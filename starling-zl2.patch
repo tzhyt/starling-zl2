@@ -818,10 +818,16 @@ index ab5aa5f..b3f6b5b 100644
      }
  }
 diff --git a/crates/horizon-client/src/ha_launcher/launcher.rs b/crates/horizon-client/src/ha_launcher/launcher.rs
-index 8b4f811..42d7751 100644
+index 8b4f811..c8a1a60 100644
 --- a/crates/horizon-client/src/ha_launcher/launcher.rs
 +++ b/crates/horizon-client/src/ha_launcher/launcher.rs
-@@ -6,10 +6,16 @@ use crate::ha_launcher::skin_head::AvatarHead as _;
+@@ -2,14 +2,22 @@
+ use crate::ha_launcher::catalog::{Catalog, Page};
+ use crate::ha_launcher::game::{self, Renderer};
+ use crate::ha_launcher::skin_head::AvatarHead as _;
++#[path = "zl2_account.rs"]
++mod account_page;
+ #[path = "chooser.rs"]
  mod chooser;
  #[path = "launcher_gesture.rs"]
  mod gesture;
@@ -838,7 +844,7 @@ index 8b4f811..42d7751 100644
  #[path = "wardrobe.rs"]
  mod wardrobe;
  use crate::ha_launcher::client::{
-@@ -58,6 +64,10 @@ pub(super) struct Launcher {
+@@ -58,6 +66,10 @@ pub(super) struct Launcher {
      drag: Option<gesture::Drag>,
      chooser: Option<chooser::Chooser>,
      exit_confirmation: bool,
@@ -849,7 +855,7 @@ index 8b4f811..42d7751 100644
      setup_destination_open: bool,
      login: login::Login,
      wardrobe: wardrobe::Wardrobe,
-@@ -208,6 +218,8 @@ impl Launcher {
+@@ -208,6 +220,8 @@ impl Launcher {
              drag: None,
              chooser: None,
              exit_confirmation: false,
@@ -858,7 +864,7 @@ index 8b4f811..42d7751 100644
              setup_destination_open: false,
              login: login::Login::new(),
              launching: false,
-@@ -689,10 +701,12 @@ impl ApplicationHandler for Launcher {
+@@ -689,10 +703,12 @@ impl ApplicationHandler for Launcher {
                  self.fail(error);
              }
          }
@@ -875,7 +881,7 @@ index 8b4f811..42d7751 100644
              || self.launching
              || self.catalog.busy()
              || self.drag.is_some()
-@@ -707,14 +721,12 @@ impl ApplicationHandler for Launcher {
+@@ -707,14 +723,12 @@ impl ApplicationHandler for Launcher {
              || (self.catalog.page == Page::Skins && self.wardrobe.is_animating())
              || self
                  .feedback
@@ -896,10 +902,19 @@ index 8b4f811..42d7751 100644
      }
      fn exiting(&mut self, _events: &ActiveEventLoop) {}
 diff --git a/crates/horizon-client/src/ha_launcher/launcher_pages.rs b/crates/horizon-client/src/ha_launcher/launcher_pages.rs
-index 40ab831..df7e22a 100644
+index 40ab831..6abd1eb 100644
 --- a/crates/horizon-client/src/ha_launcher/launcher_pages.rs
 +++ b/crates/horizon-client/src/ha_launcher/launcher_pages.rs
-@@ -390,6 +390,17 @@ pub(super) enum Action {
+@@ -242,6 +242,8 @@ pub(super) enum Action {
+     PauseCatalogDownload,
+     CancelCatalogDownload,
+     Search,
++    /// The catalogue's filter chips: 0 All, 1 Latest, 2 Most downloaded (a view option only).
++    SetCatalogSort(u8),
+     ShaderSource(crate::ha_launcher::shader_catalog::Origin),
+     ModSource(crate::ha_launcher::shader_catalog::Origin),
+     Field(&'static str),
+@@ -390,6 +392,17 @@ pub(super) enum Action {
      SelectGradStartSwatch(u32),
      SelectGradEndSwatch(u32),
      ResetTheme,
@@ -917,7 +932,7 @@ index 40ab831..df7e22a 100644
      // Intro & Installed / File Manager actions
      SkipIntro,
      SetInstalledSubTab(crate::ha_launcher::catalog::InstalledSubTab),
-@@ -445,6 +456,10 @@ pub(super) fn button_rounded(
+@@ -445,6 +458,10 @@ pub(super) fn button_rounded(
      accent: bool,
      radius: f32,
  ) {
@@ -928,7 +943,7 @@ index 40ab831..df7e22a 100644
      let [x, y, w, h] = rect;
      ui.rounded(
          x,
-@@ -510,6 +525,79 @@ pub(super) fn button_rounded(
+@@ -510,6 +527,89 @@ pub(super) fn button_rounded(
      }
  }
  
@@ -1003,12 +1018,22 @@ index 40ab831..df7e22a 100644
 +    /// A switch's position over time, keyed by where it is: 0 off, 1 on, in between while it moves.
 +    static ZL2_SWITCH: std::cell::RefCell<std::collections::HashMap<u64, (bool, f32, std::time::Instant)>> =
 +        std::cell::RefCell::new(std::collections::HashMap::new());
++
++    /// Which view option the catalogue's filter chips select: 0 All, 1 Latest, 2 Most downloaded.
++    /// The catalogue has no sort field of its own (the sources send no dates), so this only
++    /// reorders the rows the page is showing.
++    static CATALOG_SORT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
++}
++
++/// The catalogue's selected view option (see `CATALOG_SORT`).
++fn catalog_sort() -> u8 {
++    CATALOG_SORT.with(std::cell::Cell::get)
 +}
 +
  fn toggle(
      ui: &mut Ui,
      targets: &mut Vec<([f32; 4], Action)>,
-@@ -517,6 +605,10 @@ fn toggle(
+@@ -517,6 +617,10 @@ fn toggle(
      on: bool,
      action: Action,
  ) {
@@ -1019,7 +1044,7 @@ index 40ab831..df7e22a 100644
      let [x, y, w, h] = rect;
      ui.text(
          Face::Medium,
-@@ -549,6 +641,189 @@ fn toggle(
+@@ -549,6 +653,189 @@ fn toggle(
      }
  }
  
@@ -1209,7 +1234,7 @@ index 40ab831..df7e22a 100644
  #[allow(clippy::too_many_arguments)]
  fn draw_setting_card(
      ui: &mut Ui,
-@@ -561,19 +836,58 @@ fn draw_setting_card(
+@@ -561,19 +848,58 @@ fn draw_setting_card(
      title: &str,
      subtitle: &str,
      right_control: SettingControl<'_>,
@@ -1273,7 +1298,7 @@ index 40ab831..df7e22a 100644
              my3_accent(),
              &fitted_title,
          );
-@@ -582,7 +896,7 @@ fn draw_setting_card(
+@@ -582,7 +908,7 @@ fn draw_setting_card(
              Face::Regular,
              11.5,
              x + 56.0,
@@ -1282,7 +1307,7 @@ index 40ab831..df7e22a 100644
              my3_muted(),
              &fitted_sub,
          );
-@@ -607,59 +921,73 @@ fn draw_setting_card(
+@@ -607,59 +933,73 @@ fn draw_setting_card(
              | SettingControl::Button(_, _, true)
              | SettingControl::TextField { active: true, .. }
      );
@@ -1386,7 +1411,7 @@ index 40ab831..df7e22a 100644
              list_targets.push((rect, action));
              button(ui, targets, rect, label, action, accent);
          }
-@@ -673,7 +1001,7 @@ fn draw_setting_card(
+@@ -673,7 +1013,7 @@ fn draw_setting_card(
              let bw = 186.0f32.min(w * 0.46);
              let fh = if label.is_empty() { 36.0 } else { 42.0 };
              let rect = ui.text_field(
@@ -1395,7 +1420,7 @@ index 40ab831..df7e22a 100644
                  y + (h - fh) * 0.5,
                  bw,
                  fh,
-@@ -688,7 +1016,7 @@ fn draw_setting_card(
+@@ -688,7 +1028,7 @@ fn draw_setting_card(
              }
          }
          SettingControl::Stepper(value_label, minus_action, plus_action) => {
@@ -1404,7 +1429,7 @@ index 40ab831..df7e22a 100644
              let plus_rect = [right_x - 36.0, y + (h - 36.0) * 0.5, 36.0, 36.0];
              let val_w = 88.0;
              let val_x = plus_rect[0] - val_w - 6.0;
-@@ -724,7 +1052,7 @@ fn draw_setting_card(
+@@ -724,7 +1064,7 @@ fn draw_setting_card(
              minus_action,
              plus_action,
          } => {
@@ -1413,7 +1438,7 @@ index 40ab831..df7e22a 100644
              let plus_rect = [right_x - 34.0, y + (h - 34.0) * 0.5, 34.0, 34.0];
              let track_w = 112.0f32.min((w * 0.26).max(76.0));
              let track_x = plus_rect[0] - track_w - 6.0;
-@@ -818,7 +1146,12 @@ fn icon_action_button(
+@@ -818,7 +1158,12 @@ fn icon_action_button(
      action: Action,
  ) {
      let [x, y, w, h] = rect;
@@ -1427,7 +1452,7 @@ index 40ab831..df7e22a 100644
      let icon_size = 18.0;
      ui.icon(
          icon,
-@@ -1144,165 +1477,183 @@ impl Launcher {
+@@ -1144,168 +1489,187 @@ impl Launcher {
              None
          };
          let (w, h) = (ui.w, ui.h);
@@ -1751,8 +1776,13 @@ index 40ab831..df7e22a 100644
 +        let content_w = (w - content_x - if zl2 { 16.0 } else { 22.0 }).max(160.0);
          let compact = content_w < 430.0;
          let page = self.catalog.page;
-         let slide_y = self.anim.page_slide;
-@@ -1432,6 +1783,8 @@ impl Launcher {
+-        let slide_y = self.anim.page_slide;
++        // ZL2 pages start settled: the old 18 dp slide made every sub-page begin low for a frame.
++        let slide_y = if zl2 { 0.0 } else { self.anim.page_slide };
+ 
+         // When any catalog item (Mod, Pack, Shader) is downloading/installing, take the entire
+         // middle screen to show the MY3 downloading view with Speed, ETA, and Steps.
+@@ -1432,6 +1796,8 @@ impl Launcher {
                      Action::PauseInstall,
                      Action::CancelInstall,
                  );
@@ -1761,7 +1791,7 @@ index 40ab831..df7e22a 100644
              } else {
                  let card_y = 66.0 + slide_y;
                  let card_h = (h - 178.0).clamp(220.0, 280.0);
-@@ -1530,20 +1883,43 @@ impl Launcher {
+@@ -1530,20 +1896,43 @@ impl Launcher {
              self.catalog.scroll = self.catalog.scroll.min(self.wardrobe.view[2]);
          } else if page.is_catalog() {
              let header_y = 62.0 + slide_y;
@@ -1819,11 +1849,223 @@ index 40ab831..df7e22a 100644
              if matches!(page, Page::Shaders | Page::Mods) {
                  use crate::ha_launcher::shader_catalog::Origin;
                  let seg_w = 100.0;
-@@ -1671,7 +2047,35 @@ impl Launcher {
+@@ -1572,44 +1961,173 @@ impl Launcher {
+ 
+             // Search bar + Search button + Open folder / Import file pills
+             let search_y = 98.0 + slide_y;
+-            let search_btn_w = 98.0;
+-            let field_w = (content_w - search_btn_w - 8.0).max(120.0);
+             let search_hint = if page == Page::Mods {
+                 "Search mods or paste .hmod HTTPS link..."
+             } else {
+                 "Search catalog..."
+             };
+-            let search_rect = ui.text_field(
+-                content_x,
+-                search_y,
+-                field_w,
+-                36.0,
+-                "",
+-                &self.catalog.query,
+-                search_hint,
+-                self.catalog.editing == Some("search"),
+-            );
+-            self.targets.push((search_rect, Action::Field("search")));
+-
+-            button(
+-                &mut ui,
+-                &mut self.targets,
+-                [content_x + field_w + 8.0, search_y, search_btn_w, 36.0],
+-                if page == Page::Mods && self.catalog.query.trim().starts_with("https://") {
+-                    "Import .hmod"
++            let search_active = self.catalog.editing == Some("search");
++            if zl2 {
++                // ZL2: one full-width 44 dp field with 16 dp corners, and the search button as a
++                // magnifier inside its right end.
++                let field = [content_x, search_y, content_w, 44.0];
++                ui.rounded(
++                    field[0],
++                    field[1],
++                    field[2],
++                    field[3],
++                    16.0,
++                    if search_active {
++                        my3_surface_high()
++                    } else {
++                        my3_card_bg()
++                    },
++                );
++                ui.stroke_rounded(
++                    field[0],
++                    field[1],
++                    field[2],
++                    field[3],
++                    16.0,
++                    if search_active { 1.6 } else { 1.0 },
++                    if search_active {
++                        my3_accent()
++                    } else {
++                        my3_border()
++                    },
++                );
++                let pad = 16.0;
++                let text_w = (content_w - pad * 2.0 - 52.0).max(40.0);
++                let ty = search_y + (44.0 - 14.0 * 1.45) * 0.5;
++                let caret = |ui: &mut Ui, x: f32| {
++                    ui.rounded(x, ty + 1.0, 1.6, 16.0, 0.8, my3_accent());
++                };
++                if self.catalog.query.is_empty() {
++                    ui.text_clipped(
++                        Face::Regular,
++                        14.0,
++                        content_x + pad,
++                        ty,
++                        text_w,
++                        color::with_alpha(my3_muted(), 0.72),
++                        search_hint,
++                    );
++                    if search_active {
++                        caret(&mut ui, content_x + pad);
++                    }
+                 } else {
+-                    "Search"
+-                },
+-                Action::Search,
+-                true,
+-            );
++                    let drawn = ui.text_clipped(
++                        Face::Medium,
++                        14.0,
++                        content_x + pad,
++                        ty,
++                        text_w,
++                        my3_text(),
++                        &self.catalog.query,
++                    );
++                    if search_active {
++                        let x = (content_x + pad + drawn + 2.0).min(content_x + pad + text_w - 2.0);
++                        caret(&mut ui, x);
++                    }
++                }
++                let btn = [content_x + content_w - 40.0, search_y + 4.0, 36.0, 36.0];
++                ui.rounded(btn[0], btn[1], btn[2], btn[3], 18.0, my3_accent_soft());
++                ui.icon(Icon::Search, btn[0] + 9.0, btn[1] + 9.0, 18.0, my3_accent());
++                self.targets.push((field, Action::Field("search")));
++                self.targets.push((btn, Action::Search));
++            } else {
++                let search_btn_w = 98.0;
++                let field_w = (content_w - search_btn_w - 8.0).max(120.0);
++                let search_rect = ui.text_field(
++                    content_x,
++                    search_y,
++                    field_w,
++                    36.0,
++                    "",
++                    &self.catalog.query,
++                    search_hint,
++                    search_active,
++                );
++                self.targets.push((search_rect, Action::Field("search")));
++
++                button(
++                    &mut ui,
++                    &mut self.targets,
++                    [content_x + field_w + 8.0, search_y, search_btn_w, 36.0],
++                    if page == Page::Mods && self.catalog.query.trim().starts_with("https://") {
++                        "Import .hmod"
++                    } else {
++                        "Search"
++                    },
++                    Action::Search,
++                    true,
++                );
++            }
+ 
+             let kind = match page {
+                 Page::Mods => crate::ha_launcher::client::content_files::Kind::Mods,
+                 Page::Shaders => crate::ha_launcher::client::content_files::Kind::Shaders,
+                 _ => crate::ha_launcher::client::content_files::Kind::Packs,
+             };
+-            let sub_y = 140.0 + slide_y;
++
++            if zl2 {
++                // Filter chips: a view option over the rows this page shows. The catalogue has no
++                // sort setting of its own and the sources send no dates, so "Latest" keeps the
++                // catalogue's order and says so; "Most downloaded" sorts the rows on this page.
++                let chips_y = 150.0 + slide_y;
++                let selected = catalog_sort();
++                let chips: [(&str, u8); 3] = [("All", 0), ("Latest", 1), ("Most downloaded", 2)];
++                let mut cx = content_x;
++                for (label, value) in chips {
++                    let chip_w = (ui.measure(Face::Medium, 11.5, label) + 28.0).clamp(58.0, 168.0);
++                    if cx + chip_w > content_x + content_w {
++                        break;
++                    }
++                    let active = selected == value;
++                    ui.rounded(
++                        cx,
++                        chips_y,
++                        chip_w,
++                        30.0,
++                        15.0,
++                        if active {
++                            my3_accent_soft()
++                        } else {
++                            my3_surface_high()
++                        },
++                    );
++                    ui.centered_fit(
++                        Face::Medium,
++                        11.5,
++                        [cx + 6.0, chips_y, chip_w - 12.0, 30.0],
++                        if active { my3_accent() } else { my3_muted() },
++                        label,
++                    );
++                    self.targets
++                        .push(([cx, chips_y, chip_w, 30.0], Action::SetCatalogSort(value)));
++                    cx += chip_w + 8.0;
++                }
++                if selected == 1 {
++                    let note_w = content_x + content_w - cx - 8.0;
++                    if note_w > 90.0 {
++                        ui.text_clipped(
++                            Face::Regular,
++                            10.5,
++                            cx + 8.0,
++                            chips_y + 9.0,
++                            note_w,
++                            color::with_alpha(my3_muted(), 0.7),
++                            "Catalogue order — the sources send no dates",
++                        );
++                    }
++                }
++            }
++
++            let sub_y = if zl2 {
++                188.0 + slide_y
++            } else {
++                140.0 + slide_y
++            };
+             button(
+                 &mut ui,
+                 &mut self.targets,
+@@ -1658,7 +2176,7 @@ impl Launcher {
+             } else {
+                 Vec::new()
+             };
+-            let catalog_rows: Vec<_> = self
++            let mut catalog_rows: Vec<_> = self
+                 .catalog
+                 .results
+                 .iter()
+@@ -1671,9 +2189,44 @@ impl Launcher {
                              .any(|(id, _, _)| *id == p.id))
                  })
                  .collect();
 -            let row_h = 72.0;
++            if zl2 && catalog_sort() == 2 {
++                catalog_rows.sort_by(|a, b| b.1.downloads.cmp(&a.1.downloads));
++            }
 +            // ZL2 gives the catalogue rows a 12 dp seam, 16 dp corners and a 40 dp round action;
 +            // the classic shell keeps its 8 dp seam, 14 dp corners and the 100 x 38 text button.
 +            let zl2_row = zl2;
@@ -1854,9 +2096,16 @@ index 40ab831..df7e22a 100644
 +            // plus its margins), 126 dp for the classic 100 dp button and its gap.
 +            let text_max = (content_w - text_dx - if zl2_row { 74.0 } else { 126.0 }).max(80.0);
              let row_count = bundled.len() + catalog_rows.len();
-             let top = 176.0 + slide_y;
+-            let top = 176.0 + slide_y;
++            let top = if zl2 {
++                226.0 + slide_y
++            } else {
++                176.0 + slide_y
++            };
              let bottom = h - 46.0;
-@@ -1693,141 +2097,291 @@ impl Launcher {
+             self.catalog.scroll = self
+                 .catalog
+@@ -1693,141 +2246,291 @@ impl Launcher {
                  (bottom - top).max(1.0),
              ]));
  
@@ -2202,7 +2451,7 @@ index 40ab831..df7e22a 100644
                  let rich_summary = if crate::ha_launcher::catalog::native_unsupported(p) {
                      "Native .hnmod temporarily unsupported on Android; built-in mods are available."
                  } else {
-@@ -1836,20 +2390,20 @@ impl Launcher {
+@@ -1836,20 +2539,20 @@ impl Launcher {
                          .get(&p.id)
                          .map_or(p.summary.as_str(), String::as_str)
                  };
@@ -2230,7 +2479,7 @@ index 40ab831..df7e22a 100644
                      my3_muted(),
                      &summary,
                  );
-@@ -1865,20 +2419,51 @@ impl Launcher {
+@@ -1865,20 +2568,51 @@ impl Launcher {
                          p.source.label()
                      )
                  };
@@ -2288,10 +2537,12 @@ index 40ab831..df7e22a 100644
                      ui.rounded(
                          btn_rect[0],
                          btn_rect[1],
-@@ -1918,23 +2503,30 @@ impl Launcher {
+@@ -1916,25 +2650,32 @@ impl Launcher {
+                     );
+                 }
              }
- 
-             ui.set_clip(None);
+-
+-            ui.set_clip(None);
 -            let pager_y = h - 42.0;
 -            button(
 -                &mut ui,
@@ -2309,6 +2560,8 @@ index 40ab831..df7e22a 100644
 -                Action::Next,
 -                false,
 -            );
++
++            ui.set_clip(None);
 +            if !zl2_row {
 +                let pager_y = h - 42.0;
 +                button(
@@ -2336,7 +2589,38 @@ index 40ab831..df7e22a 100644
          } else if page == Page::Installed {
              self.draw_installed(&mut ui, content_x, content_w, h, compact, slide_y);
          } else {
-@@ -2177,6 +2769,41 @@ impl Launcher {
+@@ -1983,13 +2724,23 @@ impl Launcher {
+         if self.login.visible {
+             self.list_targets.clear();
+             self.list_view = None;
+-            self.login.draw(
+-                &mut ui,
+-                &mut self.targets,
+-                &self.catalog.config.name,
+-                self.catalog.editing,
+-                self.anim.modal_anim,
+-            );
++            if zl2 {
++                // ZL2 shows accounts as a page, not the full-screen modal.
++                if let Some(action) = self.draw_zl2_account(&mut ui, w, h) {
++                    if let Err(error) = self.zl2_account_apply(action) {
++                        self.error = Some(error);
++                    }
++                }
++                self.targets.clear();
++            } else {
++                self.login.draw(
++                    &mut ui,
++                    &mut self.targets,
++                    &self.catalog.config.name,
++                    self.catalog.editing,
++                    self.anim.modal_anim,
++                );
++            }
+         }
+         if let Some(chooser) = &mut self.chooser {
+             chooser.draw(&mut ui, &mut self.targets, self.anim.modal_anim);
+@@ -2177,6 +2928,41 @@ impl Launcher {
                  crate::ha_launcher::client::hud::rgba(255, 255, 255, 36),
              );
          }
@@ -2378,7 +2662,7 @@ index 40ab831..df7e22a 100644
          crate::ha_launcher::documents::draw_ui(&mut ui);
          if !self.anim.intro_done {
              if self.anim.intro_elapsed >= 1.55 {
-@@ -2212,6 +2839,7 @@ impl Launcher {
+@@ -2212,6 +2998,7 @@ impl Launcher {
          slide_y: f32,
      ) {
          use crate::ha_launcher::catalog::{InstalledFilter, InstalledSubTab};
@@ -2386,7 +2670,7 @@ index 40ab831..df7e22a 100644
          use crate::ha_launcher::client::content_files::Kind;
  
          let header_y = 60.0 + slide_y;
-@@ -2417,7 +3045,8 @@ impl Launcher {
+@@ -2417,7 +3204,8 @@ impl Launcher {
                  return;
              }
  
@@ -2396,7 +2680,7 @@ index 40ab831..df7e22a 100644
              let total_h = filtered.len() as f32 * row_h;
              let max_scroll = (total_h - (bottom - top)).max(0.0);
              self.catalog.scroll = self.catalog.scroll.clamp(0.0, max_scroll);
-@@ -2432,6 +3061,8 @@ impl Launcher {
+@@ -2432,6 +3220,8 @@ impl Launcher {
              for (row_idx, (orig_idx, item)) in filtered.into_iter().enumerate() {
                  let y = top + row_idx as f32 * row_h - self.catalog.scroll;
                  let card_h = 62.0;
@@ -2405,7 +2689,7 @@ index 40ab831..df7e22a 100644
                  let toggle_r = [content_x + content_w - 196.0, y + 12.0, 56.0, 38.0];
                  let export_r = [content_x + content_w - 132.0, y + 14.0, 58.0, 34.0];
                  let delete_r = [content_x + content_w - 68.0, y + 14.0, 58.0, 34.0];
-@@ -2445,13 +3076,13 @@ impl Launcher {
+@@ -2445,13 +3235,13 @@ impl Launcher {
                  if y + card_h < top || y > bottom {
                      continue;
                  }
@@ -2421,7 +2705,7 @@ index 40ab831..df7e22a 100644
                      if item.enabled {
                          my3_accent()
                      } else {
-@@ -2459,18 +3090,19 @@ impl Launcher {
+@@ -2459,18 +3249,19 @@ impl Launcher {
                      },
                  );
  
@@ -2447,7 +2731,7 @@ index 40ab831..df7e22a 100644
                      if item.enabled {
                          my3_accent_soft()
                      } else {
-@@ -2479,31 +3111,33 @@ impl Launcher {
+@@ -2479,31 +3270,33 @@ impl Launcher {
                  );
                  ui.icon(
                      kind_icon,
@@ -2496,7 +2780,7 @@ index 40ab831..df7e22a 100644
                  let max_title_w = (content_w - 280.0 - status_w).max(60.0);
                  let fitted_title = ui.fit_text(Face::SemiBold, 14.5, &item.title, max_title_w);
                  let title_w = ui.text(
-@@ -2549,10 +3183,21 @@ impl Launcher {
+@@ -2549,10 +3342,21 @@ impl Launcher {
                      &item.subtitle,
                  );
  
@@ -2522,7 +2806,7 @@ index 40ab831..df7e22a 100644
                  }
                  button(
                      ui,
-@@ -3751,33 +4396,619 @@ impl Launcher {
+@@ -3751,33 +4555,616 @@ impl Launcher {
              &fit_err,
          );
  
@@ -2798,8 +3082,7 @@ index 40ab831..df7e22a 100644
 +            if let Some(index) = target {
 +                let raw_y = field_row(index);
 +                if raw_y - self.catalog.scroll + ROW > ime_y - 12.0 {
-+                    self.catalog.scroll =
-+                        (raw_y + ROW - (ime_y - 16.0)).clamp(0.0, max_scroll);
++                    self.catalog.scroll = (raw_y + ROW - (ime_y - 16.0)).clamp(0.0, max_scroll);
 +                }
 +            }
 +        }
@@ -2980,8 +3263,7 @@ index 40ab831..df7e22a 100644
 +                        &fitted,
 +                    );
 +                    if let Some(clip) = ui.clip_rect(rect) {
-+                        self.targets
-+                            .push((clip, Action::SelectThemePreset(preset)));
++                        self.targets.push((clip, Action::SelectThemePreset(preset)));
 +                    }
 +                }
 +                cy += grid_h + GAP;
@@ -3037,8 +3319,7 @@ index 40ab831..df7e22a 100644
 +                        "#0B0912",
 +                    ),
 +                ];
-+                for (index, (title, subtitle, value, field, hint)) in
-+                    fields.into_iter().enumerate()
++                for (index, (title, subtitle, value, field, hint)) in fields.into_iter().enumerate()
 +                {
 +                    let row_y = cy + index as f32 * (ROW + SEAM);
 +                    let r = Self::zl2_theme_row(
@@ -3168,7 +3449,7 @@ index 40ab831..df7e22a 100644
      }
  
      /// Revamped Settings tab matching `45062.jpg` with 2-column MY3 category cards
-@@ -3794,10 +5025,11 @@ impl Launcher {
+@@ -3794,10 +5181,11 @@ impl Launcher {
          ime_top_dp: Option<f32>,
      ) {
          let cat = self.catalog.settings_category;
@@ -3181,7 +3462,7 @@ index 40ab831..df7e22a 100644
                  content_x,
                  62.0 + slide_y,
                  my3_text(),
-@@ -3846,7 +5078,9 @@ impl Launcher {
+@@ -3846,7 +5234,9 @@ impl Launcher {
              let grid_top = 98.0 + slide_y;
              let gap_x = 14.0;
              let gap_y = 12.0;
@@ -3192,7 +3473,7 @@ index 40ab831..df7e22a 100644
              let card_w = if cols == 2 {
                  (content_w - gap_x) * 0.5
              } else {
-@@ -3861,35 +5095,60 @@ impl Launcher {
+@@ -3861,35 +5251,60 @@ impl Launcher {
                  let cy = grid_top + row as f32 * (card_h + gap_y);
                  let rect = [cx, cy, card_w, card_h];
  
@@ -3271,7 +3552,7 @@ index 40ab831..df7e22a 100644
                      text_x,
                      text_block_y,
                      my3_text(),
-@@ -3897,9 +5156,9 @@ impl Launcher {
+@@ -3897,9 +5312,9 @@ impl Launcher {
                  );
                  ui.text(
                      Face::Regular,
@@ -3283,7 +3564,7 @@ index 40ab831..df7e22a 100644
                      my3_muted(),
                      &fitted_sub,
                  );
-@@ -3911,39 +5170,102 @@ impl Launcher {
+@@ -3911,46 +5326,107 @@ impl Launcher {
          }
  
          // Sub-category Header Bar with hierarchical Back button
@@ -3411,8 +3692,18 @@ index 40ab831..df7e22a 100644
 +        };
  
          let game_home = self.catalog.config.game_home(&self.home);
-         let opts =
-@@ -3983,8 +5305,20 @@ impl Launcher {
+-        let opts =
+-            crate::ha_launcher::client::settings::Settings::load(&game_home.join("options.txt"));
+-        let touch_cfg = crate::ha_launcher::client::touch::Settings::load_from(
+-            &game_home.join("horizon-touch.json"),
+-        );
++        // Two files parsed per frame used to make the settings pages scroll heavily on a phone;
++        // they change only when the player does, so a half-second cache is invisible.
++        let (opts, touch_cfg) = cached_game_settings(&game_home);
+ 
+         match cat {
+             SettingsCategory::Video => {
+@@ -3983,8 +5459,20 @@ impl Launcher {
                      _ => "Fancy ›",
                  };
                  let game_anim_off = c.disable_game_animations || touch_cfg.disable_game_animations;
@@ -3433,7 +3724,7 @@ index 40ab831..df7e22a 100644
                      (
                          "DISPLAY, RESOLUTION & RENDERER PIPELINE",
                          "Hardware GPU backend, 3D resolution scale, refresh rate & display geometry",
-@@ -3995,6 +5329,11 @@ impl Launcher {
+@@ -3995,6 +5483,11 @@ impl Launcher {
                          "Hardware GPU driver pipeline used when launching Minecraft",
                          SettingControl::Button(&renderer_str, Action::Renderer, true),
                      ),
@@ -3445,7 +3736,7 @@ index 40ab831..df7e22a 100644
                      (
                          "Client resolution scale",
                          "3D framebuffer resolution percentage (also adjustable live in-game via Floating Menu)",
-@@ -4030,6 +5369,11 @@ impl Launcher {
+@@ -4030,6 +5523,11 @@ impl Launcher {
                          "Chunk visibility, simulation radius, FOV, framerate & animation controls",
                          SettingControl::SectionHeader("Minecraft Video", Icon::Shaders),
                      ),
@@ -3457,7 +3748,7 @@ index 40ab831..df7e22a 100644
                      (
                          "Render Distance",
                          "Visible chunk radius (6–8 chunks recommended on Mali-G52 with shaders)",
-@@ -4060,6 +5404,11 @@ impl Launcher {
+@@ -4060,6 +5558,11 @@ impl Launcher {
                              plus_action: Action::FovDelta(5.0),
                          },
                      ),
@@ -3469,7 +3760,7 @@ index 40ab831..df7e22a 100644
                      (
                          "Graphics Quality Preset",
                          "Cycle between Fast, Fancy and Fabulous rendering modes",
-@@ -4100,6 +5449,7 @@ impl Launcher {
+@@ -4100,6 +5603,7 @@ impl Launcher {
                      content_w + 4.0,
                      (list_bottom - list_top).max(1.0),
                  ]));
@@ -3477,7 +3768,7 @@ index 40ab831..df7e22a 100644
                  for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
                      let y = list_top + i as f32 * step_y - self.catalog.scroll;
                      if y + card_h < list_top || y > list_bottom {
-@@ -4116,6 +5466,7 @@ impl Launcher {
+@@ -4116,6 +5620,7 @@ impl Launcher {
                          title,
                          sub,
                          ctrl,
@@ -3485,7 +3776,7 @@ index 40ab831..df7e22a 100644
                      );
                  }
                  ui.set_clip(None);
-@@ -4158,6 +5509,7 @@ impl Launcher {
+@@ -4158,6 +5663,7 @@ impl Launcher {
                      c.server.clone()
                  };
                  let game_anim_off = c.disable_game_animations || touch_cfg.disable_game_animations;
@@ -3493,7 +3784,7 @@ index 40ab831..df7e22a 100644
  
                  let rows: [(&str, &str, SettingControl<'_>); 13] = [
                      (
-@@ -4246,6 +5598,7 @@ impl Launcher {
+@@ -4246,6 +5752,7 @@ impl Launcher {
                      content_w + 4.0,
                      (list_bottom - list_top).max(1.0),
                  ]));
@@ -3501,7 +3792,7 @@ index 40ab831..df7e22a 100644
                  for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
                      let y = list_top + i as f32 * step_y - self.catalog.scroll;
                      if y + card_h < list_top || y > list_bottom {
-@@ -4262,6 +5615,7 @@ impl Launcher {
+@@ -4262,11 +5769,24 @@ impl Launcher {
                          title,
                          sub,
                          ctrl,
@@ -3509,7 +3800,24 @@ index 40ab831..df7e22a 100644
                      );
                  }
                  ui.set_clip(None);
-@@ -4275,18 +5629,18 @@ impl Launcher {
+             }
+             SettingsCategory::Theme => {
++                if zl2 {
++                    // ZL2 draws its own four-group page; the classic page below is untouched.
++                    self.draw_zl2_theme_page(
++                        ui,
++                        content_x,
++                        content_w,
++                        list_top,
++                        list_bottom,
++                        ime_top_dp,
++                    );
++                    return;
++                }
+                 use crate::ha_launcher::client::ui_theme::{
+                     BackgroundMode, GradientDirection, THEME_ACCENT_SWATCHES,
+                     THEME_BG_SWATCHES_DARK, THEME_BG_SWATCHES_LIGHT, ThemeAppearance, ThemePreset,
+@@ -4275,18 +5795,18 @@ impl Launcher {
                  let theme_cfg = self.catalog.config.theme.clone();
                  let resolved = theme_cfg.resolve();
                  let total_h = if theme_cfg.background_mode == BackgroundMode::Gradient {
@@ -3533,7 +3841,7 @@ index 40ab831..df7e22a 100644
                          }
                          _ => None,
                      };
-@@ -4309,6 +5663,76 @@ impl Launcher {
+@@ -4309,6 +5829,76 @@ impl Launcher {
                  ]));
                  let mut cy = list_top - self.catalog.scroll;
  
@@ -3610,7 +3918,7 @@ index 40ab831..df7e22a 100644
                  // 1. Live Interactive Theme Preview Card (with smooth pulse on change)
                  let pulse = 0.985 + 0.015 * self.anim.theme_pulse;
                  let prev_h = 96.0;
-@@ -4402,7 +5826,50 @@ impl Launcher {
+@@ -4402,7 +5992,50 @@ impl Launcher {
                  cy += prev_h + 14.0;
  
                  // 2. Appearance Mode (Dark Mode vs Light Mode) & Background Mode (Solid vs Gradient)
@@ -3662,7 +3970,7 @@ index 40ab831..df7e22a 100644
                      let half = (content_w - 10.0) * 0.5;
                      let quarter = (half - 6.0) * 0.5;
                      for (i, (lbl, mode, active)) in [
-@@ -4699,19 +6166,36 @@ impl Launcher {
+@@ -4699,19 +6332,36 @@ impl Launcher {
                  );
                  cy += 22.0;
                  if cy + 44.0 >= list_top && cy <= list_bottom {
@@ -3709,7 +4017,7 @@ index 40ab831..df7e22a 100644
                      }
                  }
                  cy += 44.0;
-@@ -4800,11 +6284,6 @@ impl Launcher {
+@@ -4800,11 +6450,6 @@ impl Launcher {
                  ui.set_clip(None);
              }
              SettingsCategory::Controls => {
@@ -3721,7 +4029,7 @@ index 40ab831..df7e22a 100644
                  let style = touch_cfg.control_style;
                  let is_mcpe = style == crate::ha_launcher::client::touch::ControlStyle::Mcpe;
                  let is_goy = style == crate::ha_launcher::client::touch::ControlStyle::GoyControl;
-@@ -5085,6 +6564,13 @@ impl Launcher {
+@@ -5085,6 +6730,13 @@ impl Launcher {
                      ),
                  ];
  
@@ -3735,7 +4043,7 @@ index 40ab831..df7e22a 100644
                  ui.set_clip(Some([
                      content_x - 2.0,
                      list_top,
-@@ -5211,6 +6697,7 @@ impl Launcher {
+@@ -5211,6 +6863,7 @@ impl Launcher {
                      }
                  }
  
@@ -3743,7 +4051,7 @@ index 40ab831..df7e22a 100644
                  for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
                      let y = list_top + 74.0 + i as f32 * step_y - self.catalog.scroll;
                      if y + card_h < list_top || y > list_bottom {
-@@ -5227,6 +6714,7 @@ impl Launcher {
+@@ -5227,6 +6880,7 @@ impl Launcher {
                          title,
                          sub,
                          ctrl,
@@ -3751,7 +4059,7 @@ index 40ab831..df7e22a 100644
                      );
                  }
                  ui.set_clip(None);
-@@ -5316,6 +6804,7 @@ impl Launcher {
+@@ -5316,6 +6970,7 @@ impl Launcher {
                      content_w + 4.0,
                      (list_bottom - list_top).max(1.0),
                  ]));
@@ -3759,7 +4067,7 @@ index 40ab831..df7e22a 100644
                  for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
                      let y = list_top + i as f32 * step_y - self.catalog.scroll;
                      if y + card_h < list_top || y > list_bottom {
-@@ -5332,6 +6821,7 @@ impl Launcher {
+@@ -5332,6 +6987,7 @@ impl Launcher {
                          title,
                          sub,
                          ctrl,
@@ -3767,7 +4075,7 @@ index 40ab831..df7e22a 100644
                      );
                  }
                  ui.set_clip(None);
-@@ -5394,6 +6884,7 @@ impl Launcher {
+@@ -5394,6 +7050,7 @@ impl Launcher {
                      content_w + 4.0,
                      (list_bottom - list_top).max(1.0),
                  ]));
@@ -3775,7 +4083,7 @@ index 40ab831..df7e22a 100644
                  for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
                      let y = list_top + i as f32 * step_y - self.catalog.scroll;
                      if y + card_h < list_top || y > list_bottom {
-@@ -5410,6 +6901,7 @@ impl Launcher {
+@@ -5410,6 +7067,7 @@ impl Launcher {
                          title,
                          sub,
                          ctrl,
@@ -3783,7 +4091,7 @@ index 40ab831..df7e22a 100644
                      );
                  }
                  ui.set_clip(None);
-@@ -5666,6 +7158,52 @@ impl Launcher {
+@@ -5666,6 +7324,52 @@ impl Launcher {
                  }
                  .into();
              }
@@ -3836,7 +4144,18 @@ index 40ab831..df7e22a 100644
              Some(Action::ToggleMaxFpsMode) => {
                  self.catalog.config.max_fps_mode = !self.catalog.config.max_fps_mode;
                  if self.catalog.config.max_fps_mode {
-@@ -6603,6 +8141,14 @@ impl Launcher {
+@@ -6246,6 +7950,10 @@ impl Launcher {
+                 self.catalog.offset = 0;
+                 self.catalog.search(&self.home);
+             }
++            Some(Action::SetCatalogSort(kind)) => {
++                CATALOG_SORT.with(|cell| cell.set(kind.min(2)));
++                self.catalog.scroll = 0.0;
++            }
+             Some(Action::FinishNameEdit) => {
+                 if self.catalog.editing == Some("name") {
+                     self.refresh_wardrobe_account();
+@@ -6603,6 +8311,14 @@ impl Launcher {
                  self.catalog.config.save(&self.home)?;
                  self.catalog.status = "Theme reset to Horizon default (Obsidian Violet).".into();
              }
@@ -3851,6 +4170,59 @@ index 40ab831..df7e22a 100644
              Some(Action::SkipIntro) => {
                  self.anim.intro_done = true;
              }
+@@ -7220,3 +8936,52 @@ fn wrap_text_lines(ui: &Ui, face: Face, size: f32, text: &str, max_w: f32) -> Ve
+     }
+     lines
+ }
++
++// ---- The settings pages read the game's two files at most twice a second ----
++
++thread_local! {
++    static GAME_FILES: std::cell::RefCell<
++        Option<(
++            std::path::PathBuf,
++            std::time::Instant,
++            crate::ha_launcher::client::settings::Settings,
++            crate::ha_launcher::client::touch::Settings,
++        )>,
++    > = std::cell::RefCell::new(None);
++}
++
++fn cached_game_settings(
++    game_home: &std::path::Path,
++) -> (
++    crate::ha_launcher::client::settings::Settings,
++    crate::ha_launcher::client::touch::Settings,
++) {
++    let now = std::time::Instant::now();
++    GAME_FILES.with(|cell| {
++        let mut cell = cell.borrow_mut();
++        let fresh = cell.as_ref().is_some_and(|(dir, at, _, _)| {
++            dir == game_home && now.duration_since(*at) < std::time::Duration::from_millis(500)
++        });
++        if !fresh {
++            let opts = crate::ha_launcher::client::settings::Settings::load(
++                &game_home.join("options.txt"),
++            );
++            let touch = crate::ha_launcher::client::touch::Settings::load_from(
++                &game_home.join("horizon-touch.json"),
++            );
++            *cell = Some((game_home.to_path_buf(), now, opts, touch));
++        }
++        cell.as_ref()
++            .map(|(_, _, o, t)| (o.clone(), t.clone()))
++            .unwrap_or_else(|| {
++                (
++                    crate::ha_launcher::client::settings::Settings::load(
++                        &game_home.join("options.txt"),
++                    ),
++                    crate::ha_launcher::client::touch::Settings::load_from(
++                        &game_home.join("horizon-touch.json"),
++                    ),
++                )
++            })
++    })
++}
 diff --git a/crates/horizon-client/src/ha_launcher/mod.rs b/crates/horizon-client/src/ha_launcher/mod.rs
 index 563505c..1473937 100644
 --- a/crates/horizon-client/src/ha_launcher/mod.rs
@@ -3868,10 +4240,10 @@ index 563505c..1473937 100644
  pub(crate) mod browser;
 diff --git a/crates/horizon-client/src/ha_launcher/skin_zl2.rs b/crates/horizon-client/src/ha_launcher/skin_zl2.rs
 new file mode 100644
-index 0000000..a9cbe96
+index 0000000..c693116
 --- /dev/null
 +++ b/crates/horizon-client/src/ha_launcher/skin_zl2.rs
-@@ -0,0 +1,865 @@
+@@ -0,0 +1,869 @@
 +//! The ZL2 shell: ZalithLauncher 2's Material 3 Expressive layout, drawn with this launcher's
 +//! own `Ui` primitives.
 +//!
@@ -3975,7 +4347,7 @@ index 0000000..a9cbe96
 +/// exactly on the grid's edges and a cell is as close to [`GRID_CELL`] as the width allows.
 +fn grid_cell(width: f32) -> f32 {
 +    let width = width.max(1.0);
-+    let mut columns = ((width / GRID_CELL).round().max(1.0) as usize).max(4);
++    let mut columns = ((width / GRID_CELL).round().max(0.0) as usize).max(4);
 +    if columns % 2 == 1 {
 +        columns += 1;
 +    }
@@ -4042,10 +4414,10 @@ index 0000000..a9cbe96
 +        let mut title_x = TOP_INSET;
 +        if !home {
 +            let back = [12.0, 0.0, TOP_BTN, TOP_BTN];
-+            self.zl2_icon_button(ui, back, Icon::ArrowLeft, false);
++            self.zl2_icon_button(ui, back, Icon::ArrowLeft);
 +            self.targets.push((back, self.back_action()));
 +            let home_btn = [12.0 + TOP_BTN, 0.0, TOP_BTN, TOP_BTN];
-+            self.zl2_icon_button(ui, home_btn, Icon::MicrosoftGrid, false);
++            self.zl2_icon_button(ui, home_btn, Icon::MicrosoftGrid);
 +            self.targets.push((home_btn, Action::Page(Page::Play)));
 +            title_x = 12.0 + TOP_BTN * 2.0 + 16.0;
 +        }
@@ -4076,12 +4448,14 @@ index 0000000..a9cbe96
 +            let [bx, by, bw, bh] = pressed_rect(rect, amount);
 +            let is_selected = i as i32 == selected;
 +            if is_selected && grow > 0.01 {
++                // ZL2's selected entry is a 32 dp capsule inside the 40 dp bar.
++                let pill_h = (bh - 8.0).max(0.0);
 +                ui.rounded(
 +                    bx,
-+                    by,
++                    by + (bh - pill_h).max(0.0) * 0.5,
 +                    bw,
-+                    bh,
-+                    bh.max(0.0) * 0.5,
++                    pill_h,
++                    pill_h * 0.5,
 +                    fade(th.surface_selected, grow),
 +                );
 +            }
@@ -4102,7 +4476,7 @@ index 0000000..a9cbe96
 +                },
 +            );
 +            if is_selected && grow > 0.6 {
-+                let text = ui.fit_text(Face::Medium, 13.0, *label, (bw - 74.0).max(4.0));
++                let text = ui.fit_text(Face::Medium, 13.0, *label, (bw - 62.0).max(4.0));
 +                let alpha = ((grow - 0.6) / 0.4).clamp(0.0, 1.0);
 +                ui.clipped([bx, by, bw, bh], |ui| {
 +                    ui.text(
@@ -4147,11 +4521,12 @@ index 0000000..a9cbe96
 +    /// 7:3 split of `LauncherScreen`.
 +    ///
 +    /// The ZL2 shell draws the page settled on its first frame: a page swap replaces the old page
-+    /// on the spot, so a fade-in from zero would only show the background. The grid's own 6 dp is
-+    /// the page margin; `_x`/`_w` stay in the signature for the caller's layout.
-+    pub(super) fn draw_zl2_home(&mut self, ui: &mut Ui, _x: f32, _w: f32, h: f32, slide_y: f32) {
++    /// on the spot, so a fade-in or a slide from zero would only show the background moving. The
++    /// caller's `slide_y` is not applied; the grid's own 6 dp is the page margin, and `_x`/`_w`
++    /// stay in the signature for the caller's layout.
++    pub(super) fn draw_zl2_home(&mut self, ui: &mut Ui, _x: f32, _w: f32, h: f32, _slide_y: f32) {
 +        let screen_w = ui.w.max(0.0);
-+        let top = TOP_H + slide_y;
++        let top = TOP_H;
 +        // `cardWidth = 0.3 * W - 12` (`LauncherScreen.kt`), docked 12 dp off the right edge. On a
 +        // narrow screen it keeps 180 dp so the account and version rows still read.
 +        let dock_w = (screen_w * 0.3 - DOCK_MARGIN).clamp(180.0, 320.0);
@@ -4184,8 +4559,7 @@ index 0000000..a9cbe96
 +    fn draw_zl2_version_card(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32, h: f32) {
 +        let th = crate::ha_launcher::client::ui_theme::active_theme();
 +        let rect = [x, y, w.max(0.0), h.max(0.0)];
-+        let amount = self.press_amount(ui, rect);
-+        let [x, y, w, h] = pressed_rect(rect, amount);
++        let [x, y, w, h] = rect;
 +        let radius = LauncherSkin::ZL2_CARD_RADIUS;
 +        ui.rounded(x, y, w, h, radius, th.surface);
 +        ui.border(x, y, w, h, radius, th.border);
@@ -4363,7 +4737,7 @@ index 0000000..a9cbe96
 +
 +    /// A 40 dp top-bar icon button: a circle, the icon in the bar's muted colour, and the press
 +    /// cue (0.98 and an 8% wash) — ZL2's `IconButton`, which has no resting fill.
-+    fn zl2_icon_button(&mut self, ui: &mut Ui, rect: [f32; 4], icon: Icon, selected: bool) {
++    fn zl2_icon_button(&mut self, ui: &mut Ui, rect: [f32; 4], icon: Icon) {
 +        let th = crate::ha_launcher::client::ui_theme::active_theme();
 +        let amount = self.press_amount(ui, rect);
 +        let [x, y, w, h] = pressed_rect(rect, amount);
@@ -4383,7 +4757,7 @@ index 0000000..a9cbe96
 +            x + (w - size).max(0.0) * 0.5,
 +            y + (h - size).max(0.0) * 0.5,
 +            size,
-+            if selected { th.accent } else { th.text_muted },
++            th.text_muted,
 +        );
 +    }
 +
@@ -4540,8 +4914,10 @@ index 0000000..a9cbe96
 +        // The card stays inside the screen: a long body loses its last lines rather than the
 +        // buttons their place.
 +        let room = (h - 32.0).max(120.0);
-+        let max_lines =
-+            (((room - pad * 2.0 - title_h - 10.0 - actions_h) / line_h).floor() as usize).max(1);
++        let max_lines = (((room - pad * 2.0 - title_h - 10.0 - actions_h) / line_h)
++            .floor()
++            .max(0.0) as usize)
++            .max(1);
 +        let lines = wrap_dialog_body(ui, Face::Regular, body_size, body, inner_w, max_lines);
 +        let card_h = (pad * 2.0 + title_h + 10.0 + lines.len() as f32 * line_h + actions_h)
 +            .clamp(120.0, room);
@@ -4939,6 +5315,1276 @@ index 0000000..e8035a3
 +pub fn stagger(age: f32, index: usize) -> f32 {
 +    let delay = (index as f32 * 0.025).min(0.25);
 +    enter_translate(((age - delay) / 0.35).clamp(0.0, 1.0))
++}
+diff --git a/crates/horizon-client/src/ha_launcher/zl2_account.rs b/crates/horizon-client/src/ha_launcher/zl2_account.rs
+new file mode 100644
+index 0000000..7c45e0b
+--- /dev/null
++++ b/crates/horizon-client/src/ha_launcher/zl2_account.rs
+@@ -0,0 +1,1264 @@
++//! The ZL2 shell's Account page: the login's own states — the provider list, the saved
++//! accounts, Ely.by's form, the offline name and Microsoft's device code — drawn as a page
++//! instead of the launcher's 620×600 modal.
++//!
++//! The page is a layer of its own, as `zl2_graphics` is: it paints the launcher's dark backdrop,
++//! a 40 dp top bar with the way back, the "Account" heading on the left under it, and one column
++//! of `min(w - 32, 560)` dp centred on the screen. Rows are 72 dp cards with 28 dp corners and
++//! buttons are 44 dp with 22 dp corners. Only the middle of the page scrolls; the top bar and the
++//! buttons at the foot stay put, so the page fits a 360×640 portrait phone and the same screen
++//! turned landscape.
++//!
++//! The state is the login's, never a copy: the page reads `Login`'s own fields (`providers`,
++//! `choosing`, `ely`, `offline`, `saved_accounts`, `profile`, `signed_in`, `pending()`) and
++//! writes it with its own methods (`start`, `start_ely`, `sign_out`, `close`, `hide`,
++//! `open_link`). There is no second state machine here.
++//!
++//! What the page cannot read are the login's private `state`/`message` fields: the device code
++//! itself and the sign-in errors stay in the modal's vocabulary. The Microsoft card therefore
++//! shows the account and its status, and the code is copied and opened in the browser (which
++//! carries it as `otc=`) rather than printed on the page. That, and the error text that lives in
++//! `message`, are the page's behavioural gaps; they are reported with the delivery.
++//!
++//! Taps are the launcher's: `[f32; 4]` rectangles in dp from `Launcher::cursor` and `Ui::density`,
++//! a press and a release on the same control with less than 12 dp of travel. A press that travels
++//! farther scrolls the list and fires nothing, so a list that scrolls under a finger never taps
++//! a row by accident.
++
++use std::{
++    cell::RefCell,
++    result::Result,
++    time::{Duration, Instant},
++};
++
++use super::Launcher;
++use crate::ha_launcher::client::{
++    hud::rgba,
++    ui_theme::{Face, Icon, ResolvedTheme, Ui, active_theme, color},
++};
++use crate::ha_launcher::skin_head::AvatarHead as _;
++
++/// What the page asks the launcher to do: one tap, one action, applied by
++/// [`Launcher::zl2_account_apply`].
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) enum AccountAction {
++    /// One of the four rows of the provider list: 0 Microsoft, 1 Ely.by, 2 Offline, 3 the saved
++    /// accounts. Anything else is ignored.
++    Provider(usize),
++    /// A saved account, by its index in `Login::saved_accounts`.
++    ChooseSaved(usize),
++    /// The offline profile: the provider row opens the name, the "use" button takes it.
++    Offline,
++    /// Ely.by's form (from the provider list); on the form itself, sign in.
++    Ely,
++    /// Microsoft: from the provider list, open the account; inside it, start the browser
++    /// sign-in (the device code is opened in the browser for the player).
++    Microsoft,
++    /// The current form's primary action: sign in to Ely.by, or use the offline name.
++    Submit,
++    /// Cancel the sign-in in flight, or go back to the provider list.
++    Cancel,
++    /// Copy the device code and open Microsoft's page with it.
++    CopyCode,
++    /// Sign out of the selected account.
++    SignOut,
++    /// Leave the page.
++    Close,
++}
++
++/// The page's metrics, in dp.
++const TOP_H: f32 = 40.0;
++/// The "Account" heading, under the top bar.
++const TITLE_TOP: f32 = TOP_H + 10.0;
++const TITLE_SIZE: f32 = 20.0;
++/// The scrolling list starts under the heading.
++const LIST_TOP: f32 = TOP_H + 52.0;
++/// The fixed foot of the page, and the buttons in it.
++const FOOTER_H: f32 = 58.0;
++const BUTTON_H: f32 = 44.0;
++const PAGE_PAD: f32 = 16.0;
++/// The column: `min(w - 32, 560)` dp, centred.
++const MAX_W: f32 = 560.0;
++/// A row, and the gap between rows.
++const ROW_H: f32 = 72.0;
++const ROW_GAP: f32 = 10.0;
++const ROW_RADIUS: f32 = 28.0;
++const BUTTON_RADIUS: f32 = 22.0;
++/// A tap's travel, and how long a press may stay down and still be a tap.
++const TAP_SLOP: f32 = 12.0;
++const TAP_HOLD: Duration = Duration::from_secs(2);
++/// The page is left and entered again after this long without a draw, and starts at the top.
++const PAGE_IDLE: Duration = Duration::from_millis(700);
++/// The provider rows, in [`AccountAction::Provider`] order.
++const PROVIDERS: [(&str, &str, &str); 4] = [
++    ("Microsoft", "Xbox and Minecraft profile", "M"),
++    ("Ely.by", "Alternative sign-in service", "E"),
++    ("Offline", "Play without signing in", "O"),
++    ("Saved accounts", "Switch account", "S"),
++];
++
++/// How a line of text reads.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Tone {
++    Normal,
++    Muted,
++    Accent,
++    Danger,
++}
++
++impl Tone {
++    fn color(self, th: &ResolvedTheme) -> u32 {
++        match self {
++            Tone::Normal => th.text_primary,
++            Tone::Muted => th.text_muted,
++            Tone::Accent => th.accent,
++            Tone::Danger => th.danger,
++        }
++    }
++}
++
++/// What a control means when it is released.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Target {
++    Action(AccountAction),
++    /// A text field: the page starts the edit itself, there is no action for it.
++    Field(&'static str),
++    /// The "Done" button over the keyboard: close the editor.
++    FinishEdit,
++}
++
++/// One control the page drew this frame.
++struct Hit {
++    rect: [f32; 4],
++    id: u64,
++    target: Target,
++}
++
++/// A press in progress: what it started on, where, and the scroll it started from.
++struct Press {
++    id: Option<u64>,
++    origin: (f32, f32),
++    scroll_at: f32,
++    scrolling: bool,
++    at: Instant,
++}
++
++/// The page's own state: the list's scroll and the press in flight. Thread-local because a press
++/// never spans threads and the page is drawn by one.
++#[derive(Default)]
++struct PageState {
++    scroll: f32,
++    press: Option<Press>,
++    last_draw: Option<Instant>,
++}
++
++thread_local! {
++    static PAGE: RefCell<PageState> = const { RefCell::new(PageState {
++        scroll: 0.0,
++        press: None,
++        last_draw: None,
++    }) };
++}
++
++/// One block of the scrolling column.
++enum Item {
++    /// A 72 dp card: a provider, a saved account or the offline profile.
++    Row {
++        action: AccountAction,
++        title: String,
++        detail: String,
++        current: bool,
++        /// A player name for the face, when the row is a saved account.
++        avatar: Option<String>,
++        /// A letter in an accent square instead, for a provider.
++        mark: Option<&'static str>,
++    },
++    /// A 72 dp text field the player edits with the on-screen keyboard.
++    Field {
++        name: &'static str,
++        label: &'static str,
++        value: String,
++        hint: &'static str,
++    },
++    /// A read-only card: the Microsoft account, with its status under the name.
++    Card {
++        title: String,
++        value: String,
++        note: String,
++        tone: Tone,
++    },
++    /// A button inside the list (the device code's).
++    Button {
++        label: String,
++        action: AccountAction,
++    },
++    /// Text: a sentence, already wrapped to the column.
++    Note { lines: Vec<String>, tone: Tone },
++}
++
++impl Item {
++    fn height(&self) -> f32 {
++        match self {
++            Item::Row { .. } | Item::Field { .. } => ROW_H,
++            Item::Card { .. } => 88.0,
++            Item::Button { .. } => BUTTON_H,
++            Item::Note { lines, .. } => lines.len() as f32 * 17.0 + 6.0,
++        }
++    }
++}
++
++/// Where everything sits with one scroll value: the list's blocks, then the fixed controls.
++struct Placed<'a> {
++    list: Vec<([f32; 4], &'a Item)>,
++    hits: Vec<Hit>,
++}
++
++impl Launcher {
++    /// The Account page: `w` and `h` are the launcher's size in dp. Draws its own backdrop, top
++    /// bar and fixed foot, scrolls only the list between them, and returns the control the
++    /// player released this frame, if any.
++    ///
++    /// It takes the whole window as `draw_zl2_graphics` does: the page is a layer of its own, so
++    /// the launcher can draw it over whatever page is open and keep the page behind untouched.
++    pub(super) fn draw_zl2_account(
++        &mut self,
++        ui: &mut Ui,
++        w: f32,
++        h: f32,
++    ) -> Option<AccountAction> {
++        let th = active_theme();
++        let w = if w.is_finite() { w.max(1.0) } else { 1.0 };
++        let h = if h.is_finite() { h.max(1.0) } else { 1.0 };
++
++        // The page is its own layer: the launcher's clip and list scroll must not reach it.
++        ui.set_clip(None);
++        self.list_view = None;
++
++        // A screen too small to lay out still gets its backdrop and the way back, never a panic.
++        if w < 200.0 || h < 220.0 {
++            ui.fill(0.0, 0.0, w, h, rgba(6, 8, 14, 236));
++            draw_top_bar(ui, w, &th);
++            return None;
++        }
++
++        let now = Instant::now();
++        PAGE.with(|cell| {
++            let mut state = cell.borrow_mut();
++            let stale = state
++                .last_draw
++                .is_none_or(|last| now.saturating_duration_since(last) > PAGE_IDLE);
++            if stale {
++                state.scroll = 0.0;
++                state.press = None;
++            }
++            state.last_draw = Some(now);
++        });
++
++        let offline_name = self.catalog.config.name.clone();
++        let cw = (w - 2.0 * PAGE_PAD).clamp(120.0, MAX_W);
++        let cx = (w - cw) * 0.5;
++        let footer_y = (h - FOOTER_H).max(LIST_TOP + BUTTON_H);
++        let list_bottom = (footer_y - 4.0).max(LIST_TOP + 1.0);
++        let list_h = (list_bottom - LIST_TOP).max(1.0);
++        let list_rect = [0.0, LIST_TOP, w, list_h];
++
++        let items = self.account_items(ui, cw, &offline_name);
++        let footer = self.account_footer(cx, cw, footer_y);
++        let mut total = 0.0;
++        for item in &items {
++            total += item.height() + ROW_GAP;
++        }
++        let total = (total - ROW_GAP).max(0.0);
++        let max_scroll = (total - list_h).max(0.0);
++        let mut scroll = PAGE
++            .with(|cell| cell.borrow().scroll)
++            .clamp(0.0, max_scroll);
++
++        let density = ui.density.max(0.001);
++        let mut pointer = (
++            self.cursor.0 as f32 / density,
++            self.cursor.1 as f32 / density,
++        );
++        if !pointer.0.is_finite() || !pointer.1.is_finite() {
++            pointer = (-1.0, -1.0);
++        }
++        let pressed = self.mouse_down || self.drag.is_some();
++
++        // The first pass lays the list out for the scroll the frame starts with; a drag changes
++        // it, and the frame is laid out again before it is drawn.
++        let mut placed = place(&items, cx, cw, scroll, &footer);
++        let (target, new_scroll) = PAGE.with(|cell| {
++            let mut state = cell.borrow_mut();
++            let target = update_press(
++                &mut state,
++                pressed,
++                pointer,
++                list_rect,
++                max_scroll,
++                &placed.hits,
++                now,
++            );
++            (target, state.scroll)
++        });
++        let new_scroll = new_scroll.clamp(0.0, max_scroll);
++        let scrolled = (new_scroll - scroll).abs() > 0.01;
++        if scrolled {
++            scroll = new_scroll;
++            PAGE.with(|cell| cell.borrow_mut().scroll = scroll);
++            placed = place(&items, cx, cw, scroll, &footer);
++        }
++
++        // Backdrop, top bar and heading.
++        ui.fill(0.0, 0.0, w, h, rgba(6, 8, 14, 236));
++        draw_top_bar(ui, w, &th);
++        let title = ui.fit_text(Face::SemiBold, TITLE_SIZE, "Account", w - 2.0 * PAGE_PAD);
++        ui.text(
++            Face::SemiBold,
++            TITLE_SIZE,
++            PAGE_PAD,
++            TITLE_TOP,
++            th.text_primary,
++            &title,
++        );
++
++        // The list is the only part that moves; the clip keeps its rows out of the bars.
++        ui.set_clip(Some([0.0, LIST_TOP, w, list_h]));
++        for (rect, item) in &placed.list {
++            if rect[1] + rect[3] < LIST_TOP - 1.0 || rect[1] > list_bottom {
++                continue;
++            }
++            match item {
++                Item::Row {
++                    title,
++                    detail,
++                    current,
++                    avatar,
++                    mark,
++                    ..
++                } => draw_row(
++                    ui,
++                    &th,
++                    *rect,
++                    title,
++                    detail,
++                    *current,
++                    avatar.as_deref(),
++                    *mark,
++                ),
++                Item::Field {
++                    name,
++                    label,
++                    value,
++                    hint,
++                } => draw_field(
++                    ui,
++                    *rect,
++                    label,
++                    value,
++                    hint,
++                    self.catalog.editing == Some(*name),
++                ),
++                Item::Card {
++                    title,
++                    value,
++                    note,
++                    tone,
++                } => draw_card(ui, &th, *rect, title, value, note, *tone),
++                Item::Button { label, .. } => draw_button(ui, &th, *rect, label, false),
++                Item::Note { lines, tone } => draw_note(ui, &th, *rect, lines, *tone),
++            }
++        }
++        ui.set_clip(None);
++        draw_scrollbar(ui, &th, cx + cw + 3.0, LIST_TOP, list_h, scroll, max_scroll);
++
++        // The foot: fixed, drawn over the list's edge.
++        for (rect, label, _, filled) in &footer {
++            draw_button(ui, &th, *rect, label, *filled);
++        }
++
++        // A pressed control reads pressed.
++        if pressed
++            && let Some((id, scrolling)) =
++                PAGE.with(|cell| cell.borrow().press.as_ref().map(|p| (p.id, p.scrolling)))
++            && !scrolling
++            && let Some(id) = id
++            && let Some(hit) = placed.hits.iter().find(|hit| hit.id == id)
++        {
++            ui.rounded(
++                hit.rect[0],
++                hit.rect[1],
++                hit.rect[2],
++                hit.rect[3],
++                16.0,
++                rgba(255, 255, 255, 24),
++            );
++        }
++
++        if scrolled {
++            return None;
++        }
++        match target {
++            Some(Target::Action(action)) => Some(action),
++            Some(Target::Field(name)) => {
++                self.begin_account_edit(name);
++                None
++            }
++            Some(Target::FinishEdit) => {
++                self.catalog.editing = None;
++                crate::ha_launcher::platform::hide();
++                None
++            }
++            None => None,
++        }
++    }
++
++    /// Starts editing one of the page's fields: the same plumbing the modal's `Action::Field`
++    /// uses (`Catalog::editing` plus the on-screen keyboard).
++    fn begin_account_edit(&mut self, name: &'static str) {
++        if let Some(value) = self.login.field(name) {
++            self.catalog.editing = Some(name);
++            if matches!(name, "ely_password" | "ely_otp") {
++                crate::ha_launcher::platform::show_secret(value);
++            } else {
++                crate::ha_launcher::platform::show(value);
++            }
++        } else if name == "name" {
++            self.catalog.editing = Some(name);
++            crate::ha_launcher::platform::show(&self.catalog.config.name);
++        }
++    }
++
++    /// The blocks of the current state, in the order the page shows them.
++    fn account_items(&self, ui: &Ui, width: f32, offline_name: &str) -> Vec<Item> {
++        let mut items = Vec::new();
++        if self.login.providers {
++            items.push(note(ui, width, "Choose how you want to play", Tone::Muted));
++            for (index, (label, detail, mark)) in PROVIDERS.into_iter().enumerate() {
++                items.push(Item::Row {
++                    action: AccountAction::Provider(index),
++                    title: label.to_owned(),
++                    detail: detail.to_owned(),
++                    current: false,
++                    avatar: None,
++                    mark: Some(mark),
++                });
++            }
++            return items;
++        }
++        if self.login.choosing {
++            let status = self.login.status(offline_name);
++            items.push(note(ui, width, &status, Tone::Muted));
++            let offline_label = if offline_name.trim().is_empty() {
++                "Offline player"
++            } else {
++                offline_name
++            };
++            items.push(Item::Row {
++                action: AccountAction::Offline,
++                title: offline_label.to_owned(),
++                detail: "Offline profile".into(),
++                current: self.login.profile.is_none(),
++                avatar: None,
++                mark: Some("O"),
++            });
++            for (index, account) in self.login.saved_accounts.iter().enumerate() {
++                let detail = match account.provider {
++                    crate::ha_launcher::account::Provider::Ely => "Ely.by",
++                    crate::ha_launcher::account::Provider::Microsoft => "Microsoft",
++                };
++                items.push(Item::Row {
++                    action: AccountAction::ChooseSaved(index),
++                    title: account.name.clone(),
++                    detail: detail.to_owned(),
++                    current: self.login.profile.as_deref() == Some(account.name.as_str()),
++                    avatar: Some(account.name.clone()),
++                    mark: None,
++                });
++            }
++            return items;
++        }
++        if self.login.ely {
++            items.push(note(
++                ui,
++                width,
++                "Credentials go only to authserver.ely.by",
++                Tone::Muted,
++            ));
++            items.push(Item::Field {
++                name: "ely_username",
++                label: "Username or email",
++                value: self.login.username.clone(),
++                hint: "Username or email",
++            });
++            items.push(Item::Field {
++                name: "ely_password",
++                label: "Password",
++                value: "*".repeat(self.login.password.chars().count().min(40)),
++                hint: "Password",
++            });
++            items.push(Item::Field {
++                name: "ely_otp",
++                label: "Two-factor code",
++                value: "*".repeat(self.login.otp.chars().count().min(40)),
++                hint: "Optional",
++            });
++            return items;
++        }
++        if self.login.offline {
++            items.push(note(
++                ui,
++                width,
++                "A local name for single-player and LAN",
++                Tone::Muted,
++            ));
++            items.push(Item::Field {
++                name: "name",
++                label: "Player name",
++                value: offline_name.to_owned(),
++                hint: "Enter a name",
++            });
++            items.push(note(
++                ui,
++                width,
++                &format!(
++                    "{}/16 characters · this name is local, not an online identity",
++                    offline_name.chars().count()
++                ),
++                Tone::Muted,
++            ));
++            return items;
++        }
++
++        // Microsoft: the account itself, then what the sign-in is doing.
++        let display_name = self.login.profile.as_deref().unwrap_or(offline_name);
++        let status = self.login.status(offline_name);
++        items.push(Item::Card {
++            title: "Microsoft account".into(),
++            value: display_name.to_owned(),
++            note: status,
++            tone: if self.login.signed_in {
++                Tone::Accent
++            } else {
++                Tone::Muted
++            },
++        });
++        if self.login.pending() {
++            items.push(note(
++                ui,
++                width,
++                "Signing in: the browser shows the code, or copy it and open the page.",
++                Tone::Normal,
++            ));
++            items.push(Item::Button {
++                label: "Copy code and open browser".into(),
++                action: AccountAction::CopyCode,
++            });
++        } else if self.login.signed_in {
++            items.push(note(
++                ui,
++                width,
++                "Your account is saved on this device. Sessions renew automatically.",
++                Tone::Muted,
++            ));
++        } else {
++            items.push(note(
++                ui,
++                width,
++                "You sign in inside Microsoft's browser; this app never sees your password.",
++                Tone::Muted,
++            ));
++        }
++        items
++    }
++
++    /// The fixed buttons at the foot, as `(rect, label, target, filled)`.
++    #[allow(clippy::type_complexity)]
++    fn account_footer(&self, cx: f32, cw: f32, y: f32) -> Vec<([f32; 4], String, Target, bool)> {
++        let full = [cx, y, cw, BUTTON_H];
++        let half = (cw - 10.0) * 0.5;
++        let left = [cx, y, half, BUTTON_H];
++        let right = [cx + half + 10.0, y, half, BUTTON_H];
++        if self.catalog.editing.is_some() {
++            return vec![(full, "Done".into(), Target::FinishEdit, true)];
++        }
++        if self.login.providers {
++            return vec![(
++                full,
++                "Close".into(),
++                Target::Action(AccountAction::Close),
++                false,
++            )];
++        }
++        if self.login.choosing {
++            return vec![
++                (
++                    left,
++                    "Sign out".into(),
++                    Target::Action(AccountAction::SignOut),
++                    false,
++                ),
++                (
++                    right,
++                    "Close".into(),
++                    Target::Action(AccountAction::Close),
++                    true,
++                ),
++            ];
++        }
++        if self.login.ely {
++            return vec![
++                (
++                    left,
++                    "Back".into(),
++                    Target::Action(AccountAction::Cancel),
++                    false,
++                ),
++                (
++                    right,
++                    if self.login.pending() {
++                        "Signing in…".to_owned()
++                    } else {
++                        "Sign in".to_owned()
++                    },
++                    Target::Action(AccountAction::Submit),
++                    true,
++                ),
++            ];
++        }
++        if self.login.offline {
++            return vec![
++                (
++                    left,
++                    "Back".into(),
++                    Target::Action(AccountAction::Cancel),
++                    false,
++                ),
++                (
++                    right,
++                    "Use offline account".into(),
++                    Target::Action(AccountAction::Submit),
++                    true,
++                ),
++            ];
++        }
++        if self.login.pending() {
++            return vec![
++                (
++                    left,
++                    "Cancel".into(),
++                    Target::Action(AccountAction::Cancel),
++                    false,
++                ),
++                (
++                    right,
++                    "Copy code".into(),
++                    Target::Action(AccountAction::CopyCode),
++                    true,
++                ),
++            ];
++        }
++        if self.login.signed_in {
++            return vec![
++                (
++                    left,
++                    "Sign out".into(),
++                    Target::Action(AccountAction::SignOut),
++                    false,
++                ),
++                (
++                    right,
++                    "Close".into(),
++                    Target::Action(AccountAction::Close),
++                    true,
++                ),
++            ];
++        }
++        vec![
++            (
++                left,
++                "Back".into(),
++                Target::Action(AccountAction::Cancel),
++                false,
++            ),
++            (
++                right,
++                "Sign in with browser".to_owned(),
++                Target::Action(AccountAction::Microsoft),
++                true,
++            ),
++        ]
++    }
++
++    /// Applies one [`AccountAction`] to the login the launcher already owns.
++    pub(super) fn zl2_account_apply(&mut self, action: AccountAction) -> Result<(), String> {
++        match action {
++            AccountAction::Provider(index) => match index {
++                0 => {
++                    self.login.choosing = false;
++                    self.login.providers = false;
++                    self.login.ely = false;
++                    self.login.offline = false;
++                    self.login.visible = true;
++                }
++                1 => {
++                    self.login.providers = false;
++                    self.login.close();
++                    self.login.ely = true;
++                    self.login.visible = true;
++                }
++                2 => {
++                    self.login.providers = false;
++                    self.login.offline = true;
++                    self.login.ely = false;
++                    self.login.choosing = false;
++                    self.login.visible = true;
++                }
++                3 => {
++                    self.login.providers = false;
++                    self.login.refresh_status();
++                    self.login.choosing = true;
++                    self.login.ely = false;
++                    self.login.visible = true;
++                }
++                _ => {}
++            },
++            AccountAction::ChooseSaved(index) => {
++                let mut accounts = crate::ha_launcher::account::Accounts::load();
++                if let Some(account) = self.login.saved_accounts.get(index)
++                    && accounts.accounts.iter().any(|a| a.key() == account.key())
++                {
++                    accounts.selected = Some(account.key());
++                    accounts.save()?;
++                }
++                self.login.refresh_status();
++                self.refresh_wardrobe_account();
++            }
++            AccountAction::Offline => {
++                if self.login.providers {
++                    // The provider row opens the name; the foot's button takes it.
++                    self.login.providers = false;
++                    self.login.offline = true;
++                    self.login.ely = false;
++                    self.login.choosing = false;
++                    self.login.visible = true;
++                } else {
++                    // The saved-accounts row, or the offline form's own button: no online
++                    // account, and the launcher's own name stays the offline one.
++                    self.catalog.config.save(&self.home)?;
++                    self.catalog.editing = None;
++                    crate::ha_launcher::platform::hide();
++                    self.login.hide();
++                    let mut accounts = crate::ha_launcher::account::Accounts::load();
++                    accounts.selected = None;
++                    accounts.save()?;
++                    self.login.choosing = false;
++                    self.login.offline = false;
++                    self.login.refresh_status();
++                    self.refresh_wardrobe_account();
++                }
++            }
++            AccountAction::Ely => {
++                if self.login.ely {
++                    if !self.login.pending() {
++                        self.catalog.editing = None;
++                        crate::ha_launcher::platform::hide();
++                        self.login.start_ely();
++                    }
++                } else {
++                    self.login.providers = false;
++                    self.login.close();
++                    self.login.ely = true;
++                    self.login.visible = true;
++                }
++            }
++            AccountAction::Microsoft => {
++                if self.login.providers || self.login.choosing {
++                    self.login.providers = false;
++                    self.login.choosing = false;
++                    self.login.ely = false;
++                    self.login.offline = false;
++                    self.login.visible = true;
++                } else if !self.login.ely && !self.login.offline {
++                    self.catalog.editing = None;
++                    crate::ha_launcher::platform::hide();
++                    if !self.login.pending() {
++                        self.login.start(&self.catalog.config.microsoft_client_id);
++                    }
++                }
++            }
++            AccountAction::Submit => {
++                if self.login.ely {
++                    self.catalog.editing = None;
++                    crate::ha_launcher::platform::hide();
++                    if !self.login.pending() {
++                        self.login.start_ely();
++                    }
++                } else if self.login.offline {
++                    return self.zl2_account_apply(AccountAction::Offline);
++                }
++            }
++            AccountAction::Cancel => {
++                if self.login.pending() {
++                    self.login.close();
++                    self.login.visible = true;
++                } else {
++                    self.login.offline = false;
++                    self.login.ely = false;
++                    self.login.choosing = false;
++                    self.login.providers = true;
++                    self.login.visible = true;
++                }
++            }
++            AccountAction::CopyCode => self.login.open_link(),
++            AccountAction::SignOut => {
++                self.login.sign_out();
++                self.refresh_wardrobe_account();
++            }
++            AccountAction::Close => {
++                self.login.hide();
++                crate::ha_launcher::platform::hide();
++                self.catalog.editing = None;
++                self.refresh_wardrobe_account();
++                PAGE.with(|cell| *cell.borrow_mut() = PageState::default());
++            }
++        }
++        Ok(())
++    }
++}
++
++/// Lays the list out for `scroll` and collects the hit targets: the list's own controls, the top
++/// bar's back button and the foot's buttons.
++fn place<'a>(
++    items: &'a [Item],
++    cx: f32,
++    cw: f32,
++    scroll: f32,
++    footer: &[([f32; 4], String, Target, bool)],
++) -> Placed<'a> {
++    let mut list = Vec::with_capacity(items.len());
++    let mut hits = Vec::with_capacity(items.len() + footer.len() + 1);
++    let mut y = LIST_TOP - scroll;
++    for item in items {
++        let height = item.height();
++        let rect = [cx, y, cw, height];
++        let target = match item {
++            Item::Row { action, .. } => Some(Target::Action(*action)),
++            Item::Field { name, .. } => Some(Target::Field(*name)),
++            Item::Button { action, .. } => Some(Target::Action(*action)),
++            Item::Card { .. } | Item::Note { .. } => None,
++        };
++        if let Some(target) = target {
++            hits.push(Hit {
++                rect,
++                id: rect_id(rect),
++                target,
++            });
++        }
++        list.push((rect, item));
++        y += height + ROW_GAP;
++    }
++    let back = [6.0, 2.0, 36.0, 36.0];
++    hits.push(Hit {
++        rect: back,
++        id: rect_id(back),
++        target: Target::Action(AccountAction::Close),
++    });
++    for (rect, _, target, _) in footer {
++        hits.push(Hit {
++            rect: *rect,
++            id: rect_id(*rect),
++            target: *target,
++        });
++    }
++    Placed { list, hits }
++}
++
++/// The 40 dp bar: the way back, and nothing else (the heading is under it).
++fn draw_top_bar(ui: &mut Ui, w: f32, th: &ResolvedTheme) {
++    ui.fill(0.0, TOP_H - 1.0, w, 1.0, color::with_alpha(th.border, 0.45));
++    let button = [6.0, 2.0, 36.0, 36.0];
++    ui.rounded(
++        button[0],
++        button[1],
++        button[2],
++        button[3],
++        18.0,
++        color::with_alpha(th.surface_bright, 0.85),
++    );
++    ui.icon(
++        Icon::ArrowLeft,
++        button[0] + 8.0,
++        button[1] + 8.0,
++        20.0,
++        th.text_primary,
++    );
++}
++
++/// A 72 dp card: a face or a letter, the name, a line under it, and a check when it is the
++/// account in use.
++fn draw_row(
++    ui: &mut Ui,
++    th: &ResolvedTheme,
++    rect: [f32; 4],
++    title: &str,
++    detail: &str,
++    current: bool,
++    avatar: Option<&str>,
++    mark: Option<&str>,
++) {
++    let [x, y, w, h] = rect;
++    ui.rounded(x, y, w, h, ROW_RADIUS, color::with_alpha(th.surface, 0.94));
++    ui.border(
++        x,
++        y,
++        w,
++        h,
++        ROW_RADIUS,
++        if current {
++            color::with_alpha(th.accent, 0.9)
++        } else {
++            color::with_alpha(th.border, 0.9)
++        },
++    );
++    let face = (h - 26.0).clamp(36.0, 44.0);
++    let fx = x + 14.0;
++    let fy = y + (h - face) * 0.5;
++    match (avatar, mark) {
++        (Some(name), _) => ui.avatar_head_2d(fx, fy, face, name),
++        (None, Some(letter)) => {
++            ui.rounded(fx, fy, face, face, 14.0, color::with_alpha(th.accent, 0.16));
++            let letter_w = ui.measure(Face::SemiBold, 17.0, letter);
++            ui.text(
++                Face::SemiBold,
++                17.0,
++                fx + (face - letter_w) * 0.5,
++                fy + (face - 17.0 * 1.45) * 0.5,
++                th.accent,
++                letter,
++            );
++        }
++        (None, None) => {}
++    }
++    let text_x = fx + face + 14.0;
++    let text_w = (x + w - 42.0 - text_x).max(60.0);
++    let fitted = ui.fit_text(Face::SemiBold, 15.0, title, text_w);
++    ui.text(
++        Face::SemiBold,
++        15.0,
++        text_x,
++        y + 13.0,
++        th.text_primary,
++        &fitted,
++    );
++    let detail = if current {
++        format!("{detail} · Current")
++    } else {
++        detail.to_owned()
++    };
++    let fitted = ui.fit_text(Face::Regular, 11.5, &detail, text_w);
++    ui.text(
++        Face::Regular,
++        11.5,
++        text_x,
++        y + h - 27.0,
++        if current { th.accent } else { th.text_muted },
++        &fitted,
++    );
++    if current {
++        ui.icon(
++            Icon::Check,
++            x + w - 30.0,
++            y + (h - 18.0) * 0.5,
++            18.0,
++            th.accent,
++        );
++    }
++}
++
++/// A 72 dp text field.
++fn draw_field(ui: &mut Ui, rect: [f32; 4], label: &str, value: &str, hint: &str, focused: bool) {
++    let [x, y, w, h] = rect;
++    ui.text_field(x, y, w, h, label, value, hint, focused);
++}
++
++/// A read-only card: the account's name and the status under it.
++fn draw_card(
++    ui: &mut Ui,
++    th: &ResolvedTheme,
++    rect: [f32; 4],
++    title: &str,
++    value: &str,
++    note: &str,
++    tone: Tone,
++) {
++    let [x, y, w, h] = rect;
++    ui.rounded(x, y, w, h, ROW_RADIUS, color::with_alpha(th.surface, 0.94));
++    ui.border(x, y, w, h, ROW_RADIUS, color::with_alpha(th.border, 0.9));
++    let title = ui.fit_text(Face::SemiBold, 10.5, title, w - 32.0);
++    ui.text(
++        Face::SemiBold,
++        10.5,
++        x + 16.0,
++        y + 11.0,
++        th.text_muted,
++        &title,
++    );
++    let value = ui.fit_text(Face::SemiBold, 19.0, value, w - 32.0);
++    ui.text(
++        Face::SemiBold,
++        19.0,
++        x + 16.0,
++        y + 27.0,
++        th.text_primary,
++        &value,
++    );
++    let note = ui.fit_text(Face::Regular, 11.5, note, w - 32.0);
++    ui.text(
++        Face::Regular,
++        11.5,
++        x + 16.0,
++        y + h - 25.0,
++        tone.color(th),
++        &note,
++    );
++}
++
++/// A 44 dp button, 22 dp corners: filled (accent) or tonal (surface).
++fn draw_button(ui: &mut Ui, th: &ResolvedTheme, rect: [f32; 4], label: &str, filled: bool) {
++    let [x, y, w, h] = rect;
++    if filled {
++        ui.rounded(
++            x,
++            y,
++            w,
++            h,
++            BUTTON_RADIUS,
++            color::with_alpha(th.accent, 0.96),
++        );
++    } else {
++        ui.rounded(
++            x,
++            y,
++            w,
++            h,
++            BUTTON_RADIUS,
++            color::with_alpha(th.surface_bright, 0.9),
++        );
++        ui.border(
++            x,
++            y,
++            w,
++            h,
++            BUTTON_RADIUS,
++            color::with_alpha(th.border, 0.85),
++        );
++    }
++    let fitted = ui.fit_text(Face::SemiBold, 13.5, label, w - 28.0);
++    let text_w = ui.measure(Face::SemiBold, 13.5, &fitted);
++    ui.text(
++        Face::SemiBold,
++        13.5,
++        x + (w - text_w) * 0.5,
++        y + (h - 13.5 * 1.45) * 0.5,
++        if filled {
++            th.on_accent
++        } else {
++            th.text_primary
++        },
++        &fitted,
++    );
++}
++
++fn draw_note(ui: &mut Ui, th: &ResolvedTheme, rect: [f32; 4], lines: &[String], tone: Tone) {
++    let color = tone.color(th);
++    for (i, line) in lines.iter().enumerate() {
++        ui.text(
++            Face::Regular,
++            11.5,
++            rect[0] + 4.0,
++            rect[1] + i as f32 * 17.0,
++            color,
++            line,
++        );
++    }
++}
++
++fn draw_scrollbar(
++    ui: &mut Ui,
++    th: &ResolvedTheme,
++    x: f32,
++    top: f32,
++    height: f32,
++    scroll: f32,
++    max_scroll: f32,
++) {
++    if max_scroll <= 0.5 {
++        return;
++    }
++    let track = height.max(1.0);
++    let thumb = (track * track / (track + max_scroll)).max(24.0).min(track);
++    let y = top + (track - thumb) * (scroll / max_scroll).clamp(0.0, 1.0);
++    ui.rounded(x, top, 3.0, track, 1.5, color::with_alpha(th.border, 0.35));
++    ui.rounded(
++        x,
++        y,
++        3.0,
++        thumb,
++        1.5,
++        color::with_alpha(th.text_muted, 0.55),
++    );
++}
++
++/// A sentence wrapped to `width` at the note size.
++fn note(ui: &Ui, width: f32, text: &str, tone: Tone) -> Item {
++    let mut lines = Vec::new();
++    let mut line = String::new();
++    for word in text.split_whitespace() {
++        let candidate = if line.is_empty() {
++            word.to_owned()
++        } else {
++            format!("{line} {word}")
++        };
++        if !line.is_empty() && ui.measure(Face::Regular, 11.5, &candidate) > width - 8.0 {
++            lines.push(std::mem::take(&mut line));
++            line = word.to_owned();
++        } else {
++            line = candidate;
++        }
++    }
++    if !line.is_empty() {
++        lines.push(line);
++    }
++    if lines.is_empty() {
++        lines.push(String::new());
++    }
++    Item::Note { lines, tone }
++}
++
++/// Whether a point is inside `[x, y, w, h]`.
++fn rect_contains(rect: [f32; 4], point: (f32, f32)) -> bool {
++    point.0 >= rect[0]
++        && point.0 <= rect[0] + rect[2]
++        && point.1 >= rect[1]
++        && point.1 <= rect[1] + rect[3]
++}
++
++/// A control's identity across frames: where it was drawn, in quarter-dp.
++fn rect_id([x, y, w, h]: [f32; 4]) -> u64 {
++    let q = |v: f32| (v * 4.0).round() as i64 as u64;
++    q(x) ^ q(y).rotate_left(16) ^ q(w).rotate_left(32) ^ q(h).rotate_left(48)
++}
++
++/// The topmost control under `point`.
++fn control_at(hits: &[Hit], point: (f32, f32)) -> Option<&Hit> {
++    hits.iter().rev().find(|hit| rect_contains(hit.rect, point))
++}
++
++/// Advances the page's press/scroll state and returns the control a release completed.
++fn update_press(
++    state: &mut PageState,
++    pressed: bool,
++    pointer: (f32, f32),
++    list: [f32; 4],
++    max_scroll: f32,
++    hits: &[Hit],
++    now: Instant,
++) -> Option<Target> {
++    let mut chosen = None;
++    if pressed {
++        if state.press.is_none() {
++            let hit = control_at(hits, pointer);
++            state.press = Some(Press {
++                id: hit.map(|hit| hit.id),
++                origin: pointer,
++                scroll_at: state.scroll,
++                scrolling: false,
++                at: now,
++            });
++        } else if let Some(press) = state.press.as_mut() {
++            let dy = pointer.1 - press.origin.1;
++            let travel = (pointer.0 - press.origin.0).hypot(dy);
++            if !press.scrolling && rect_contains(list, press.origin) && travel > TAP_SLOP {
++                press.scrolling = true;
++            }
++            if press.scrolling {
++                state.scroll = (press.scroll_at - dy).clamp(0.0, max_scroll);
++            }
++        }
++    } else if let Some(press) = state.press.take() {
++        let travel = (pointer.0 - press.origin.0).hypot(pointer.1 - press.origin.1);
++        let fresh = now.saturating_duration_since(press.at) <= TAP_HOLD;
++        if !press.scrolling
++            && travel < TAP_SLOP
++            && fresh
++            && let Some(hit) = control_at(hits, pointer)
++            && Some(hit.id) == press.id
++        {
++            chosen = Some(hit.target);
++        }
++    }
++    chosen
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn close_hit() -> Hit {
++        Hit {
++            rect: [10.0, 10.0, 100.0, 72.0],
++            id: rect_id([10.0, 10.0, 100.0, 72.0]),
++            target: Target::Action(AccountAction::Close),
++        }
++    }
++
++    #[test]
++    fn a_tap_lands_on_the_control_it_started_on() {
++        let hits = [close_hit()];
++        let mut state = PageState::default();
++        let now = Instant::now();
++        let list = [0.0, 0.0, 200.0, 200.0];
++        assert_eq!(
++            update_press(&mut state, true, (20.0, 20.0), list, 0.0, &hits, now),
++            None
++        );
++        assert_eq!(
++            update_press(&mut state, false, (22.0, 24.0), list, 0.0, &hits, now),
++            Some(Target::Action(AccountAction::Close))
++        );
++    }
++
++    #[test]
++    fn a_drag_scrolls_the_list_and_fires_nothing() {
++        let hits = [close_hit()];
++        let mut state = PageState {
++            scroll: 40.0,
++            ..Default::default()
++        };
++        let now = Instant::now();
++        let list = [0.0, 0.0, 200.0, 200.0];
++        assert_eq!(
++            update_press(&mut state, true, (20.0, 20.0), list, 400.0, &hits, now),
++            None
++        );
++        assert_eq!(
++            update_press(&mut state, true, (20.0, 60.0), list, 400.0, &hits, now),
++            None
++        );
++        assert_eq!(state.scroll, 0.0);
++        assert_eq!(
++            update_press(&mut state, false, (20.0, 60.0), list, 400.0, &hits, now),
++            None
++        );
++    }
++
++    #[test]
++    fn a_narrow_phone_keeps_the_column_inside_the_screen() {
++        let w: f32 = 360.0;
++        let cw = (w - 2.0 * PAGE_PAD).clamp(120.0, MAX_W);
++        assert_eq!(cw, 328.0);
++        assert!((w - cw) * 0.5 >= PAGE_PAD);
++        let wide: f32 = 900.0;
++        assert_eq!((wide - 2.0 * PAGE_PAD).clamp(120.0, MAX_W), MAX_W);
++    }
 +}
 diff --git a/crates/horizon-client/src/ha_launcher/zl2_graphics.rs b/crates/horizon-client/src/ha_launcher/zl2_graphics.rs
 new file mode 100644
