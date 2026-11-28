@@ -1721,7 +1721,7 @@ index 563505c..a98cd5f 100644
  pub(crate) mod browser;
 diff --git a/crates/horizon-client/src/ha_launcher/skin_zl2.rs b/crates/horizon-client/src/ha_launcher/skin_zl2.rs
 new file mode 100644
-index 0000000..627301c
+index 0000000..6b9cd3f
 --- /dev/null
 +++ b/crates/horizon-client/src/ha_launcher/skin_zl2.rs
 @@ -0,0 +1,886 @@
@@ -2395,8 +2395,8 @@ index 0000000..627301c
 +        self.targets.clear();
 +
 +        let pad = 20.0;
-+        let title_size = 20.0;
-+        let body_size = 12.5;
++        let title_size: f32 = 20.0;
++        let body_size: f32 = 12.5;
 +        let line_h = (body_size * 1.45).round();
 +        let btn_h = 44.0;
 +        let btn_gap = 8.0;

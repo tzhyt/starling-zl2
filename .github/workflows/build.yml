@@ -29,6 +29,9 @@ jobs:
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
             "build-tools;35.0.0" "platforms;android-36" "ndk;28.2.13676358" > /dev/null
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src -> target
       - name: Rust for Android
         run: |
           cd src
