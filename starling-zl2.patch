@@ -1,8 +1,17 @@
 diff --git a/crates/horizon-client-render/src/gfx.rs b/crates/horizon-client-render/src/gfx.rs
-index 44fd079..1ac692c 100644
+index 44fd079..9b4b793 100644
 --- a/crates/horizon-client-render/src/gfx.rs
 +++ b/crates/horizon-client-render/src/gfx.rs
-@@ -5863,6 +5863,9 @@ impl Renderer {
+@@ -411,6 +411,8 @@ mod entity_source;
+ pub mod external;
+ mod flat;
+ mod frame_gen;
++/// Why frame generation is not making frames, when it is switched on (`held_off`).
++pub use frame_gen::HeldOff;
+ mod frustum;
+ mod gpu_culling;
+ mod hdr;
+@@ -5863,6 +5865,9 @@ impl Renderer {
      /// as the spare (`release_surface`): `resume` would take it back, on a window that is gone,
      /// and draw to nothing (a black screen on the way back from the browser or the file picker).
      pub fn suspend(&mut self) {
@@ -12,7 +21,7 @@ index 44fd079..1ac692c 100644
          self.surface = None;
          *self
              .spare_surface
-@@ -7463,6 +7466,13 @@ impl Renderer {
+@@ -7463,6 +7468,13 @@ impl Renderer {
      pub fn frame_generation_share(&self) -> Option<f32> {
          self.frame_gen.made_share
      }
@@ -20,13 +29,13 @@ index 44fd079..1ac692c 100644
 +    /// Whether frame generation is holding its made frames back because the real ones are
 +    /// too slow (`FrameGen::frames_are_smooth`: under 45 fps): the setting is on and no
 +    /// made frame is shown. For the settings page and the debug overlay to say so.
-+    pub fn frame_generation_held_off(&self) -> bool {
++    pub fn frame_generation_held_off(&self) -> Option<HeldOff> {
 +        self.frame_gen.held_off()
 +    }
      /// Frame generation on or off (FSR 3.1's frame interpolation).
      pub fn set_frame_generation(&mut self, on: bool) {
          if !on {
-@@ -8525,7 +8535,12 @@ impl Renderer {
+@@ -8525,7 +8537,12 @@ impl Renderer {
          // Frame generation: its present thread acquires and presents, this frame draws
          // into frames of its own. Not over menus that blur the frame, a shader pack's
          // own post passes, HDR (or the 16-bit frame it was started with) or the title screen.
@@ -39,7 +48,7 @@ index 44fd079..1ac692c 100644
              && !self.frame_gen.paused
              && self.hdr.is_none()
              && self.output.frame.format == self.config.format.remove_srgb_suffix()
-@@ -8533,6 +8548,10 @@ impl Renderer {
+@@ -8533,6 +8550,10 @@ impl Renderer {
              && frame.menu_blur.is_none()
              && self.pack_post.as_ref().is_none_or(|p| p.1.is_none())
              && self.native.as_ref().is_none_or(|n| n.post.is_none())
@@ -51,7 +60,7 @@ index 44fd079..1ac692c 100644
                  || self.config.usage.contains(wgpu::TextureUsages::COPY_DST));
          if !fg {
 diff --git a/crates/horizon-client-render/src/gfx/frame_gen.rs b/crates/horizon-client-render/src/gfx/frame_gen.rs
-index e205068..46374b5 100644
+index e205068..f868890 100644
 --- a/crates/horizon-client-render/src/gfx/frame_gen.rs
 +++ b/crates/horizon-client-render/src/gfx/frame_gen.rs
 @@ -6,6 +6,11 @@
@@ -66,17 +75,23 @@ index e205068..46374b5 100644
  
  mod interpolation;
  mod motion;
-@@ -25,6 +30,27 @@ use std::{
+@@ -25,6 +30,45 @@ use std::{
  /// Frames to draw into: a pair being drawn, a pair waiting and a pair being shown.
  const FRAMES: usize = 6;
  
 +/// The real frames per second under which frame generation holds its made frames back
 +/// (a slow pair smears more than it smooths), and above which it brings them back after
 +/// `RESUME_HOLD` of them: the gap between the two keeps a machine on the edge from
-+/// switching every other frame.
++/// switching every other frame. An uncapped frame rate uses them as they are; a cap
++/// follows them down instead (`cutoffs`).
 +const MIN_FPS: f32 = 45.0;
 +const RESUME_FPS: f32 = 55.0;
 +const RESUME_HOLD: Duration = Duration::from_secs(2);
++/// The lowest floor a frame rate cap may lower `MIN_FPS` to: under 24 real frames a
++/// second a made frame is a smear however it is placed.
++const MIN_FLOOR: f32 = 24.0;
++/// Vanilla's "unlimited" frame rate, as `max_fps` stores it (`MinFps` 0: none at all).
++const UNLIMITED_FPS: i32 = 260;
 +/// Real frame times averaged for that: two seconds at 60 frames a second.
 +const FPS_SAMPLES: usize = 120;
 +/// The fewest frame times decided on: a handful of them is one stall, not a frame rate.
@@ -84,6 +99,18 @@ index e205068..46374b5 100644
 +/// A frame longer than this counts as this: a load or a restored window is one slow
 +/// frame, not a slow machine (as the shown interval, `FrameGen::present`).
 +const STALL: Duration = Duration::from_millis(250);
++
++/// Why the made frames are held back (`FrameGen::held_off`), the setting on but no made
++/// frame shown.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum HeldOff {
++    /// The real frames come slower than the floor (`cutoffs`): the machine, not a setting,
++    /// is what keeps the made frames off.
++    LowFps,
++    /// The frame rate cap itself is under that floor, so no real frame can reach it: the
++    /// cap is too low for a made frame to have anything to start from.
++    Capped,
++}
 +
 +/// How far the camera may travel between two frames, in blocks, and how far it may turn,
 +/// in radians, before a made frame between them smears a jump across the screen instead
@@ -94,7 +121,7 @@ index e205068..46374b5 100644
  /// `HORIZON_FRAMEGEN_DEBUG=generated`: show only made frames (AMD's debug view), so a
  /// screenshot or an offscreen frame is the made one; `motion`: the same, each made frame
  /// showing what moved on its own in blue (its motion vectors in red and green).
-@@ -55,6 +81,20 @@ pub struct FrameGen {
+@@ -55,6 +99,23 @@ pub struct FrameGen {
      interval: Duration,
      /// The last frame's unjittered `view_proj` and camera.
      previous: Option<(DMat4, DVec3)>,
@@ -108,14 +135,17 @@ index e205068..46374b5 100644
 +    fps_at: usize,
 +    fps_filled: usize,
 +    frame_started: Option<Instant>,
-+    /// The made frames are held back: the real ones are too slow.
-+    held_off: bool,
++    /// The frame rate cap the limiter paces to, in frames a second (`0` or `>= 260`: none):
++    /// the cutoff follows it down (`cutoffs`).
++    cap: i32,
++    /// Why the made frames are held back, `None` while they run.
++    held: Option<HeldOff>,
 +    /// Since when the real frames have held above `RESUME_FPS` while held back.
 +    recovered: Option<Instant>,
      /// The last frame's hand vertices and the bob and view they were drawn with.
      hand: Vec<crate::mesher::Vertex>,
      hand_view: Mat4,
-@@ -110,6 +150,14 @@ impl FrameGen {
+@@ -110,6 +171,15 @@ impl FrameGen {
              last: None,
              interval: Duration::from_millis(16),
              previous: None,
@@ -125,12 +155,13 @@ index e205068..46374b5 100644
 +            fps_at: 0,
 +            fps_filled: 0,
 +            frame_started: None,
-+            held_off: false,
++            cap: 0,
++            held: None,
 +            recovered: None,
              hand: Vec::new(),
              hand_view: Mat4::IDENTITY,
              offscreen_generated: None,
-@@ -129,6 +177,7 @@ impl FrameGen {
+@@ -129,6 +199,7 @@ impl FrameGen {
          (self.real, self.made) = (0, 0);
          self.last = None;
          self.previous = None;
@@ -138,21 +169,28 @@ index e205068..46374b5 100644
          self.hand.clear();
          if let Some(motion) = &mut self.motion {
              motion.reset();
-@@ -189,11 +238,69 @@ impl FrameGen {
+@@ -189,11 +260,90 @@ impl FrameGen {
              .track(entities, spans, camera);
      }
  
-+    /// Whether the made frames are held back because the real ones are too slow: the
-+    /// setting can be on with no made frame shown (`frames_are_smooth`).
-+    pub fn held_off(&self) -> bool {
-+        self.held_off
++    /// Why the made frames are held back, `None` while they run: the setting can be on with
++    /// no made frame shown (`frames_are_smooth`).
++    pub fn held_off(&self) -> Option<HeldOff> {
++        self.held
++    }
++
++    /// The frame rate cap the limiter paces to, in frames a second (`0` or `260` and up:
++    /// no cap). The cutoff follows a low cap down (`cutoffs`), so a machine capped at 30 a
++    /// second can still have made frames between its real ones.
++    pub fn set_frame_cap(&mut self, fps: i32) {
++        self.cap = fps;
 +    }
 +
 +    /// Records this frame's start (`now`, the render loop's own clock) and says whether the
-+    /// made frames may run: held back while the real frames average below `MIN_FPS`, back
-+    /// once they hold above `RESUME_FPS` for `RESUME_HOLD`. Called on every frame, on or
-+    /// off, so the cutoff sees the frames recover while it holds them off. No allocation:
-+    /// a fixed ring, its sum kept as it goes.
++    /// made frames may run: held back while the real frames average below the floor, back
++    /// once they hold above the resume rate for `RESUME_HOLD` (`cutoffs` follows the frame
++    /// rate cap). Called on every frame, on or off, so the cutoff sees the frames recover
++    /// while it holds them off. No allocation: a fixed ring, its sum kept as it goes.
 +    pub fn frames_are_smooth(&mut self, now: Instant) -> bool {
 +        if let Some(started) = self.frame_started {
 +            let time = (now - started).min(STALL);
@@ -166,30 +204,44 @@ index e205068..46374b5 100644
 +            self.fps_at = (self.fps_at + 1) % FPS_SAMPLES;
 +        }
 +        self.frame_started = Some(now);
++        let (floor, resume) = cutoffs(self.cap);
++        // A cap under the floor: no real frame can reach it, whatever the machine does.
++        if (self.cap as f32) < floor {
++            if self.held != Some(HeldOff::Capped) {
++                self.held = Some(HeldOff::Capped);
++                self.recovered = None;
++                log::info!(
++                    "Horizon frame generation: made frames off, the {} fps cap is under the \
++                     {floor:.0} fps they need",
++                    self.cap
++                );
++            }
++            return false;
++        }
 +        if self.fps_filled < FPS_SETTLED {
 +            return true;
 +        }
 +        let fps = self.fps_filled as f32 / self.fps_total.as_secs_f32().max(f32::EPSILON);
-+        if self.held_off {
-+            if fps < RESUME_FPS {
++        if self.held.is_some() {
++            if fps < resume {
 +                self.recovered = None;
 +                return false;
 +            }
 +            if now - *self.recovered.get_or_insert(now) < RESUME_HOLD {
 +                return false;
 +            }
-+            self.held_off = false;
++            self.held = None;
 +            self.recovered = None;
 +            log::info!(
 +                "Horizon frame generation: made frames back on, the real frames hold {fps:.0} fps"
 +            );
 +            true
-+        } else if fps < MIN_FPS {
-+            self.held_off = true;
++        } else if fps < floor {
++            self.held = Some(HeldOff::LowFps);
 +            self.recovered = None;
 +            log::info!(
 +                "Horizon frame generation: made frames held off, the real frames average \
-+                 {fps:.0} fps (under {MIN_FPS:.0})"
++                 {fps:.0} fps (under {floor:.0})"
 +            );
 +            false
 +        } else {
@@ -208,7 +260,7 @@ index e205068..46374b5 100644
          previous.map(|(p, pc)| super::world_post::reprojection(p, pc, current, camera).as_mat4())
      }
  
-@@ -299,7 +406,9 @@ impl FrameGen {
+@@ -299,7 +449,9 @@ impl FrameGen {
      ) -> bool {
          let gpu = self.gpu.as_mut().expect("world() ran this frame");
          post.finish_with(encoder, screen, &gpu.world_group, None);
@@ -219,10 +271,31 @@ index e205068..46374b5 100644
          let reproject = camera.reproject.unwrap_or(Mat4::IDENTITY);
          let object_motion = self
              .motion
-@@ -393,6 +502,46 @@ impl FrameGen {
+@@ -393,6 +545,67 @@ impl FrameGen {
      }
  }
  
++/// The real frames per second under which the made frames are held back, and the rate they
++/// come back at (after `RESUME_HOLD`), for a frame rate cap of `cap` frames a second
++/// (`0` or `UNLIMITED_FPS` and up: no cap).
++///
++/// A cap lowers the bar with it — 30 a second makes 24 the floor, or a machine capped there
++/// could never have a made frame — but never below `MIN_FLOOR`, and never above the
++/// uncapped `MIN_FPS`: a cap is a ceiling the machine need not reach, so 0.8 of a 120 a
++/// second cap would hold the made frames off on a 60 Hz screen and make a *higher* cap a
++/// *stricter* rule, backwards. The resume rate stops just under the cap when the cap leaves
++/// no room for `floor + 8`: at a 30 a second cap that would be 32, which no capped frame
++/// reaches, and the made frames would never come back.
++fn cutoffs(cap: i32) -> (f32, f32) {
++    if cap <= 0 || cap >= UNLIMITED_FPS {
++        return (MIN_FPS, RESUME_FPS);
++    }
++    let rate = cap as f32;
++    let floor = (rate * 0.8).max(MIN_FLOOR).min(MIN_FPS);
++    let resume = (floor + 8.0).min(rate - 1.0).max(floor + 1.0);
++    (floor, resume)
++}
++
 +/// Where a `view_proj` looks: its forward and up in its own space (the frame's camera is
 +/// the origin: the matrix holds the lens and the rotation only). `None` for one with no
 +/// view ray to read.
@@ -266,7 +339,7 @@ index e205068..46374b5 100644
  /// A frame to draw into, like the swapchain's.
  fn frame(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgpu::Texture {
      device.create_texture(&wgpu::TextureDescriptor {
-@@ -541,6 +690,83 @@ mod tests {
+@@ -541,6 +754,83 @@ mod tests {
          }
      }
  
@@ -485,6 +558,74 @@ index 16eb010..5f479ff 100644
  pub mod import;
  pub mod inv_sort;
  pub mod item_activation;
+diff --git a/crates/horizon-client/src/game/interface/hud_room.rs b/crates/horizon-client/src/game/interface/hud_room.rs
+index c1947c7..4e02128 100644
+--- a/crates/horizon-client/src/game/interface/hud_room.rs
++++ b/crates/horizon-client/src/game/interface/hud_room.rs
+@@ -90,6 +90,20 @@ impl Game<'_> {
+         self.draw_chat_bar(batch);
+         self.draw_command_prompt(batch);
+         area.finish(batch);
++
++        // The ZL2 sidebar (frame generation, resolution, back to the launcher): drawn last so it
++        // sits over the controls, and only in a world with the HUD showing.
++        #[cfg(target_os = "android")]
++        if self.screen == Screen::Playing
++            && self.title.is_none()
++            && !self.ui.hide_gui
++            && crate::ha_launcher::zl2_ingame::draw(&self.gui.atlas, batch, None, false, false)
++        {
++            // The sidebar's "Back to launcher": save the world and end the game, as the pause
++            // menu's Launcher button does.
++            crate::ha_launcher::back_to_launcher();
++            let _ = self.begin_closing_save(true);
++        }
+     }
+ 
+     fn interface_insets(&self, batch: &HudBatch) -> [f32; 4] {
+diff --git a/crates/horizon-client/src/game/starling/mobile_controls/mod.rs b/crates/horizon-client/src/game/starling/mobile_controls/mod.rs
+index d57a5bb..af14baf 100644
+--- a/crates/horizon-client/src/game/starling/mobile_controls/mod.rs
++++ b/crates/horizon-client/src/game/starling/mobile_controls/mod.rs
+@@ -244,6 +244,16 @@ impl Game<'_> {
+             .frame_at
+             .replace(now)
+             .map_or(0., |at| now.duration_since(at).as_secs_f32().min(0.2));
++        // The ZL2 sidebar shows the frame rate and what share of frames frame generation made.
++        #[cfg(target_os = "android")]
++        if dt > 0.0 {
++            crate::ha_launcher::zl2_ingame::observe(
++                1.0 / dt,
++                self.renderer
++                    .as_ref()
++                    .and_then(|r| r.frame_generation_share()),
++            );
++        }
+         let in_menu = self.pad_in_menu();
+         // The F3+F4 switcher opens while F3 is held and picks the mode when F3 is let go: going
+         // into it lets go of nothing, else the cancelled F3 closed it the next frame (#461).
+@@ -443,6 +453,21 @@ impl Game<'_> {
+         }
+         let mut b = HudBatch::new([w, h], self.settings.gui_scale_inputs());
+         let p = [t.location.x as f32 / b.scale, t.location.y as f32 / b.scale];
++        #[cfg(target_os = "android")]
++        if self.screen == Screen::Playing
++            && crate::ha_launcher::zl2_ingame::finger(
++                &self.gui.atlas,
++                &mut b,
++                p,
++                t.phase == winit::event::TouchPhase::Started,
++                matches!(
++                    t.phase,
++                    winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled
++                ),
++            )
++        {
++            return;
++        }
+         let n = [
+             t.location.x as f32 / w.max(1) as f32,
+             t.location.y as f32 / h.max(1) as f32,
 diff --git a/crates/horizon-client/src/ha_launcher/catalog.rs b/crates/horizon-client/src/ha_launcher/catalog.rs
 index ab5aa5f..b3f6b5b 100644
 --- a/crates/horizon-client/src/ha_launcher/catalog.rs
@@ -582,10 +723,10 @@ index ab5aa5f..b3f6b5b 100644
      }
  }
 diff --git a/crates/horizon-client/src/ha_launcher/launcher.rs b/crates/horizon-client/src/ha_launcher/launcher.rs
-index 8b4f811..ff28a2f 100644
+index 8b4f811..42d7751 100644
 --- a/crates/horizon-client/src/ha_launcher/launcher.rs
 +++ b/crates/horizon-client/src/ha_launcher/launcher.rs
-@@ -6,10 +6,14 @@ use crate::ha_launcher::skin_head::AvatarHead as _;
+@@ -6,10 +6,16 @@ use crate::ha_launcher::skin_head::AvatarHead as _;
  mod chooser;
  #[path = "launcher_gesture.rs"]
  mod gesture;
@@ -595,29 +736,34 @@ index 8b4f811..ff28a2f 100644
  mod login;
  #[path = "launcher_pages.rs"]
  mod pages;
++#[path = "zl2_renderer.rs"]
++mod renderer_page;
 +#[path = "skin_zl2.rs"]
 +mod skin;
  #[path = "wardrobe.rs"]
  mod wardrobe;
  use crate::ha_launcher::client::{
-@@ -58,6 +62,8 @@ pub(super) struct Launcher {
+@@ -58,6 +64,10 @@ pub(super) struct Launcher {
      drag: Option<gesture::Drag>,
      chooser: Option<chooser::Chooser>,
      exit_confirmation: bool,
 +    /// The Graphics & Frame Generation page is open over the launcher.
 +    pub(super) gfx_open: bool,
++    /// The renderer & driver page is open over the launcher.
++    pub(super) renderer_open: bool,
      setup_destination_open: bool,
      login: login::Login,
      wardrobe: wardrobe::Wardrobe,
-@@ -208,6 +214,7 @@ impl Launcher {
+@@ -208,6 +218,8 @@ impl Launcher {
              drag: None,
              chooser: None,
              exit_confirmation: false,
 +            gfx_open: false,
++            renderer_open: false,
              setup_destination_open: false,
              login: login::Login::new(),
              launching: false,
-@@ -689,10 +696,12 @@ impl ApplicationHandler for Launcher {
+@@ -689,10 +701,12 @@ impl ApplicationHandler for Launcher {
                  self.fail(error);
              }
          }
@@ -634,7 +780,7 @@ index 8b4f811..ff28a2f 100644
              || self.launching
              || self.catalog.busy()
              || self.drag.is_some()
-@@ -707,14 +716,12 @@ impl ApplicationHandler for Launcher {
+@@ -707,14 +721,12 @@ impl ApplicationHandler for Launcher {
              || (self.catalog.page == Page::Skins && self.wardrobe.is_animating())
              || self
                  .feedback
@@ -655,10 +801,10 @@ index 8b4f811..ff28a2f 100644
      }
      fn exiting(&mut self, _events: &ActiveEventLoop) {}
 diff --git a/crates/horizon-client/src/ha_launcher/launcher_pages.rs b/crates/horizon-client/src/ha_launcher/launcher_pages.rs
-index 40ab831..49308af 100644
+index 40ab831..fb51c74 100644
 --- a/crates/horizon-client/src/ha_launcher/launcher_pages.rs
 +++ b/crates/horizon-client/src/ha_launcher/launcher_pages.rs
-@@ -390,6 +390,15 @@ pub(super) enum Action {
+@@ -390,6 +390,17 @@ pub(super) enum Action {
      SelectGradStartSwatch(u32),
      SelectGradEndSwatch(u32),
      ResetTheme,
@@ -671,10 +817,12 @@ index 40ab831..49308af 100644
 +    /// Open or close the Graphics & Frame Generation page.
 +    OpenGfxPage,
 +    CloseGfxPage,
++    /// Open or close the renderer & driver page.
++    OpenRendererPage,
      // Intro & Installed / File Manager actions
      SkipIntro,
      SetInstalledSubTab(crate::ha_launcher::catalog::InstalledSubTab),
-@@ -445,6 +454,10 @@ pub(super) fn button_rounded(
+@@ -445,6 +456,10 @@ pub(super) fn button_rounded(
      accent: bool,
      radius: f32,
  ) {
@@ -685,7 +833,7 @@ index 40ab831..49308af 100644
      let [x, y, w, h] = rect;
      ui.rounded(
          x,
-@@ -510,6 +523,79 @@ pub(super) fn button_rounded(
+@@ -510,6 +525,79 @@ pub(super) fn button_rounded(
      }
  }
  
@@ -765,7 +913,7 @@ index 40ab831..49308af 100644
  fn toggle(
      ui: &mut Ui,
      targets: &mut Vec<([f32; 4], Action)>,
-@@ -517,6 +603,10 @@ fn toggle(
+@@ -517,6 +605,10 @@ fn toggle(
      on: bool,
      action: Action,
  ) {
@@ -776,7 +924,7 @@ index 40ab831..49308af 100644
      let [x, y, w, h] = rect;
      ui.text(
          Face::Medium,
-@@ -549,6 +639,196 @@ fn toggle(
+@@ -549,6 +641,196 @@ fn toggle(
      }
  }
  
@@ -973,7 +1121,7 @@ index 40ab831..49308af 100644
  #[allow(clippy::too_many_arguments)]
  fn draw_setting_card(
      ui: &mut Ui,
-@@ -561,19 +841,36 @@ fn draw_setting_card(
+@@ -561,19 +843,36 @@ fn draw_setting_card(
      title: &str,
      subtitle: &str,
      right_control: SettingControl<'_>,
@@ -1015,7 +1163,7 @@ index 40ab831..49308af 100644
              my3_accent(),
              &fitted_title,
          );
-@@ -582,13 +879,17 @@ fn draw_setting_card(
+@@ -582,13 +881,17 @@ fn draw_setting_card(
              Face::Regular,
              11.5,
              x + 56.0,
@@ -1035,7 +1183,7 @@ index 40ab831..49308af 100644
          ui.rounded(chip_x, chip_y, chip_w, 24.0, 12.0, my3_accent_soft());
          ui.border(chip_x, chip_y, chip_w, 24.0, 12.0, my3_accent());
          ui.centered_fit(
-@@ -607,45 +908,54 @@ fn draw_setting_card(
+@@ -607,45 +910,54 @@ fn draw_setting_card(
              | SettingControl::Button(_, _, true)
              | SettingControl::TextField { active: true, .. }
      );
@@ -1117,7 +1265,7 @@ index 40ab831..49308af 100644
          my3_muted(),
          &fitted_sub,
      );
-@@ -653,13 +963,13 @@ fn draw_setting_card(
+@@ -653,13 +965,13 @@ fn draw_setting_card(
      match right_control {
          SettingControl::SectionHeader(..) => {}
          SettingControl::Toggle(on, action) => {
@@ -1133,7 +1281,7 @@ index 40ab831..49308af 100644
              list_targets.push((rect, action));
              button(ui, targets, rect, label, action, accent);
          }
-@@ -673,7 +983,7 @@ fn draw_setting_card(
+@@ -673,7 +985,7 @@ fn draw_setting_card(
              let bw = 186.0f32.min(w * 0.46);
              let fh = if label.is_empty() { 36.0 } else { 42.0 };
              let rect = ui.text_field(
@@ -1142,7 +1290,7 @@ index 40ab831..49308af 100644
                  y + (h - fh) * 0.5,
                  bw,
                  fh,
-@@ -688,7 +998,7 @@ fn draw_setting_card(
+@@ -688,7 +1000,7 @@ fn draw_setting_card(
              }
          }
          SettingControl::Stepper(value_label, minus_action, plus_action) => {
@@ -1151,7 +1299,7 @@ index 40ab831..49308af 100644
              let plus_rect = [right_x - 36.0, y + (h - 36.0) * 0.5, 36.0, 36.0];
              let val_w = 88.0;
              let val_x = plus_rect[0] - val_w - 6.0;
-@@ -724,7 +1034,7 @@ fn draw_setting_card(
+@@ -724,7 +1036,7 @@ fn draw_setting_card(
              minus_action,
              plus_action,
          } => {
@@ -1160,7 +1308,7 @@ index 40ab831..49308af 100644
              let plus_rect = [right_x - 34.0, y + (h - 34.0) * 0.5, 34.0, 34.0];
              let track_w = 112.0f32.min((w * 0.26).max(76.0));
              let track_x = plus_rect[0] - track_w - 6.0;
-@@ -818,7 +1128,12 @@ fn icon_action_button(
+@@ -818,7 +1130,12 @@ fn icon_action_button(
      action: Action,
  ) {
      let [x, y, w, h] = rect;
@@ -1174,7 +1322,7 @@ index 40ab831..49308af 100644
      let icon_size = 18.0;
      ui.icon(
          icon,
-@@ -1144,165 +1459,184 @@ impl Launcher {
+@@ -1144,165 +1461,183 @@ impl Launcher {
              None
          };
          let (w, h) = (ui.w, ui.h);
@@ -1300,9 +1448,7 @@ index 40ab831..49308af 100644
 -            has_any_modal,
 -            self.catalog.sections,
 -        );
-+            || self.exit_confirmation
-+            || self.gfx_open;
- 
+-
 -        // Draw gliding MY3 active indicator pill
 -        ui.rounded(
 -            10.0,
@@ -1312,7 +1458,9 @@ index 40ab831..49308af 100644
 -            nav_h * 0.5,
 -            my3_nav_active(),
 -        );
--
++            || self.exit_confirmation
++            || self.gfx_open;
+ 
 -        for (i, page) in Page::ALL.iter().enumerate() {
 -            let nx = 10.0;
 -            let ny = nav_start_y + i as f32 * nav_step;
@@ -1422,7 +1570,6 @@ index 40ab831..49308af 100644
 +        // ---- Left Vertical Navigation Rail + Smooth Gliding Active Pill ----
 +        let sidebar_w = if w < 560.0 { 136.0 } else { 184.0 };
 +        if zl2 {
-+            self.draw_zl2_rail(&mut ui, w, h);
 +            self.anim.step(
 +                self.catalog.page,
 +                self.catalog.settings_category,
@@ -1500,7 +1647,7 @@ index 40ab831..49308af 100644
          let compact = content_w < 430.0;
          let page = self.catalog.page;
          let slide_y = self.anim.page_slide;
-@@ -1432,6 +1766,8 @@ impl Launcher {
+@@ -1432,6 +1767,8 @@ impl Launcher {
                      Action::PauseInstall,
                      Action::CancelInstall,
                  );
@@ -1509,16 +1656,65 @@ index 40ab831..49308af 100644
              } else {
                  let card_y = 66.0 + slide_y;
                  let card_h = (h - 178.0).clamp(220.0, 280.0);
-@@ -1532,7 +1868,7 @@ impl Launcher {
+@@ -1530,20 +1867,43 @@ impl Launcher {
+             self.catalog.scroll = self.catalog.scroll.min(self.wardrobe.view[2]);
+         } else if page.is_catalog() {
              let header_y = 62.0 + slide_y;
-             ui.text(
-                 Face::SemiBold,
+-            ui.text(
+-                Face::SemiBold,
 -                19.0,
-+                if zl2 { 24.0 } else { 19.0 },
-                 content_x,
-                 header_y,
-                 my3_text(),
-@@ -2177,6 +2513,24 @@ impl Launcher {
+-                content_x,
+-                header_y,
+-                my3_text(),
+-                if page == Page::Mods {
+-                    "Mods"
+-                } else if page == Page::Shaders {
+-                    "Shader Packs"
+-                } else {
+-                    "Resource Packs"
+-                },
+-            );
++            if zl2 {
++                // The ZL2 top bar has four entries, so the three catalogues are tabs here.
++                let tab_w = 96.0f32.min((content_w - 12.0) / 3.0);
++                for (i, (p, label)) in [
++                    (Page::Mods, "Mods"),
++                    (Page::Packs, "Packs"),
++                    (Page::Shaders, "Shaders"),
++                ]
++                .into_iter()
++                .enumerate()
++                {
++                    let rect = [content_x + i as f32 * (tab_w + 6.0), header_y, tab_w, 34.0];
++                    button(
++                        &mut ui,
++                        &mut self.targets,
++                        rect,
++                        label,
++                        Action::Page(p),
++                        p == page,
++                    );
++                }
++            } else {
++                ui.text(
++                    Face::SemiBold,
++                    19.0,
++                    content_x,
++                    header_y,
++                    my3_text(),
++                    if page == Page::Mods {
++                        "Mods"
++                    } else if page == Page::Shaders {
++                        "Shader Packs"
++                    } else {
++                        "Resource Packs"
++                    },
++                );
++            }
+             if matches!(page, Page::Shaders | Page::Mods) {
+                 use crate::ha_launcher::shader_catalog::Origin;
+                 let seg_w = 100.0;
+@@ -2177,6 +2537,41 @@ impl Launcher {
                  crate::ha_launcher::client::hud::rgba(255, 255, 255, 36),
              );
          }
@@ -1540,10 +1736,27 @@ index 40ab831..49308af 100644
 +            self.targets.clear();
 +            self.list_targets.clear();
 +        }
++        if self.renderer_open {
++            if let Some(action) = self.draw_zl2_renderer(&mut ui, w, h) {
++                match action {
++                    crate::ha_launcher::launcher::renderer_page::RendererAction::Close => {
++                        self.renderer_open = false;
++                        self.anim.trigger_page_transition();
++                    }
++                    other => {
++                        if let Err(error) = self.zl2_renderer_apply(other) {
++                            self.error = Some(error);
++                        }
++                    }
++                }
++            }
++            self.targets.clear();
++            self.list_targets.clear();
++        }
          crate::ha_launcher::documents::draw_ui(&mut ui);
          if !self.anim.intro_done {
              if self.anim.intro_elapsed >= 1.55 {
-@@ -3794,10 +4148,11 @@ impl Launcher {
+@@ -3794,10 +4189,11 @@ impl Launcher {
          ime_top_dp: Option<f32>,
      ) {
          let cat = self.catalog.settings_category;
@@ -1556,7 +1769,7 @@ index 40ab831..49308af 100644
                  content_x,
                  62.0 + slide_y,
                  my3_text(),
-@@ -3846,7 +4201,9 @@ impl Launcher {
+@@ -3846,7 +4242,9 @@ impl Launcher {
              let grid_top = 98.0 + slide_y;
              let gap_x = 14.0;
              let gap_y = 12.0;
@@ -1567,7 +1780,7 @@ index 40ab831..49308af 100644
              let card_w = if cols == 2 {
                  (content_w - gap_x) * 0.5
              } else {
-@@ -3861,35 +4218,60 @@ impl Launcher {
+@@ -3861,35 +4259,60 @@ impl Launcher {
                  let cy = grid_top + row as f32 * (card_h + gap_y);
                  let rect = [cx, cy, card_w, card_h];
  
@@ -1645,7 +1858,7 @@ index 40ab831..49308af 100644
                      text_x,
                      text_block_y,
                      my3_text(),
-@@ -3897,9 +4279,9 @@ impl Launcher {
+@@ -3897,9 +4320,9 @@ impl Launcher {
                  );
                  ui.text(
                      Face::Regular,
@@ -1657,7 +1870,7 @@ index 40ab831..49308af 100644
                      my3_muted(),
                      &fitted_sub,
                  );
-@@ -3911,39 +4293,88 @@ impl Launcher {
+@@ -3911,39 +4334,88 @@ impl Launcher {
          }
  
          // Sub-category Header Bar with hierarchical Back button
@@ -1772,7 +1985,7 @@ index 40ab831..49308af 100644
  
          let game_home = self.catalog.config.game_home(&self.home);
          let opts =
-@@ -3983,8 +4414,21 @@ impl Launcher {
+@@ -3983,8 +4455,21 @@ impl Launcher {
                      _ => "Fancy ›",
                  };
                  let game_anim_off = c.disable_game_animations || touch_cfg.disable_game_animations;
@@ -1794,7 +2007,19 @@ index 40ab831..49308af 100644
                      (
                          "DISPLAY, RESOLUTION & RENDERER PIPELINE",
                          "Hardware GPU backend, 3D resolution scale, refresh rate & display geometry",
-@@ -4030,6 +4474,11 @@ impl Launcher {
+@@ -3995,6 +4480,11 @@ impl Launcher {
+                         "Hardware GPU driver pipeline used when launching Minecraft",
+                         SettingControl::Button(&renderer_str, Action::Renderer, true),
+                     ),
++                    (
++                        "Renderers & drivers",
++                        "Pick Vulkan, the compatibility path, OpenGL ES or an installed custom Vulkan driver",
++                        SettingControl::Button("Open ›", Action::OpenRendererPage, true),
++                    ),
+                     (
+                         "Client resolution scale",
+                         "3D framebuffer resolution percentage (also adjustable live in-game via Floating Menu)",
+@@ -4030,6 +4520,11 @@ impl Launcher {
                          "Chunk visibility, simulation radius, FOV, framerate & animation controls",
                          SettingControl::SectionHeader("Minecraft Video", Icon::Shaders),
                      ),
@@ -1806,7 +2031,7 @@ index 40ab831..49308af 100644
                      (
                          "Render Distance",
                          "Visible chunk radius (6–8 chunks recommended on Mali-G52 with shaders)",
-@@ -4060,6 +4509,11 @@ impl Launcher {
+@@ -4060,6 +4555,11 @@ impl Launcher {
                              plus_action: Action::FovDelta(5.0),
                          },
                      ),
@@ -1818,7 +2043,7 @@ index 40ab831..49308af 100644
                      (
                          "Graphics Quality Preset",
                          "Cycle between Fast, Fancy and Fabulous rendering modes",
-@@ -4100,6 +4554,7 @@ impl Launcher {
+@@ -4100,6 +4600,7 @@ impl Launcher {
                      content_w + 4.0,
                      (list_bottom - list_top).max(1.0),
                  ]));
@@ -1826,7 +2051,7 @@ index 40ab831..49308af 100644
                  for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
                      let y = list_top + i as f32 * step_y - self.catalog.scroll;
                      if y + card_h < list_top || y > list_bottom {
-@@ -4116,6 +4571,7 @@ impl Launcher {
+@@ -4116,6 +4617,7 @@ impl Launcher {
                          title,
                          sub,
                          ctrl,
@@ -1834,7 +2059,7 @@ index 40ab831..49308af 100644
                      );
                  }
                  ui.set_clip(None);
-@@ -4158,6 +4614,14 @@ impl Launcher {
+@@ -4158,6 +4660,14 @@ impl Launcher {
                      c.server.clone()
                  };
                  let game_anim_off = c.disable_game_animations || touch_cfg.disable_game_animations;
@@ -1849,7 +2074,7 @@ index 40ab831..49308af 100644
  
                  let rows: [(&str, &str, SettingControl<'_>); 13] = [
                      (
-@@ -4246,6 +4710,7 @@ impl Launcher {
+@@ -4246,6 +4756,7 @@ impl Launcher {
                      content_w + 4.0,
                      (list_bottom - list_top).max(1.0),
                  ]));
@@ -1857,7 +2082,7 @@ index 40ab831..49308af 100644
                  for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
                      let y = list_top + i as f32 * step_y - self.catalog.scroll;
                      if y + card_h < list_top || y > list_bottom {
-@@ -4262,6 +4727,7 @@ impl Launcher {
+@@ -4262,6 +4773,7 @@ impl Launcher {
                          title,
                          sub,
                          ctrl,
@@ -1865,7 +2090,7 @@ index 40ab831..49308af 100644
                      );
                  }
                  ui.set_clip(None);
-@@ -4275,18 +4741,18 @@ impl Launcher {
+@@ -4275,18 +4787,18 @@ impl Launcher {
                  let theme_cfg = self.catalog.config.theme.clone();
                  let resolved = theme_cfg.resolve();
                  let total_h = if theme_cfg.background_mode == BackgroundMode::Gradient {
@@ -1889,7 +2114,7 @@ index 40ab831..49308af 100644
                          }
                          _ => None,
                      };
-@@ -4309,6 +4775,76 @@ impl Launcher {
+@@ -4309,6 +4821,76 @@ impl Launcher {
                  ]));
                  let mut cy = list_top - self.catalog.scroll;
  
@@ -1966,7 +2191,7 @@ index 40ab831..49308af 100644
                  // 1. Live Interactive Theme Preview Card (with smooth pulse on change)
                  let pulse = 0.985 + 0.015 * self.anim.theme_pulse;
                  let prev_h = 96.0;
-@@ -4402,7 +4938,50 @@ impl Launcher {
+@@ -4402,7 +4984,50 @@ impl Launcher {
                  cy += prev_h + 14.0;
  
                  // 2. Appearance Mode (Dark Mode vs Light Mode) & Background Mode (Solid vs Gradient)
@@ -2018,7 +2243,7 @@ index 40ab831..49308af 100644
                      let half = (content_w - 10.0) * 0.5;
                      let quarter = (half - 6.0) * 0.5;
                      for (i, (lbl, mode, active)) in [
-@@ -4699,19 +5278,36 @@ impl Launcher {
+@@ -4699,19 +5324,36 @@ impl Launcher {
                  );
                  cy += 22.0;
                  if cy + 44.0 >= list_top && cy <= list_bottom {
@@ -2065,7 +2290,7 @@ index 40ab831..49308af 100644
                      }
                  }
                  cy += 44.0;
-@@ -5211,6 +5807,7 @@ impl Launcher {
+@@ -5211,6 +5853,7 @@ impl Launcher {
                      }
                  }
  
@@ -2073,7 +2298,7 @@ index 40ab831..49308af 100644
                  for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
                      let y = list_top + 74.0 + i as f32 * step_y - self.catalog.scroll;
                      if y + card_h < list_top || y > list_bottom {
-@@ -5227,6 +5824,7 @@ impl Launcher {
+@@ -5227,6 +5870,7 @@ impl Launcher {
                          title,
                          sub,
                          ctrl,
@@ -2081,7 +2306,7 @@ index 40ab831..49308af 100644
                      );
                  }
                  ui.set_clip(None);
-@@ -5316,6 +5914,7 @@ impl Launcher {
+@@ -5316,6 +5960,7 @@ impl Launcher {
                      content_w + 4.0,
                      (list_bottom - list_top).max(1.0),
                  ]));
@@ -2089,7 +2314,7 @@ index 40ab831..49308af 100644
                  for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
                      let y = list_top + i as f32 * step_y - self.catalog.scroll;
                      if y + card_h < list_top || y > list_bottom {
-@@ -5332,6 +5931,7 @@ impl Launcher {
+@@ -5332,6 +5977,7 @@ impl Launcher {
                          title,
                          sub,
                          ctrl,
@@ -2097,7 +2322,7 @@ index 40ab831..49308af 100644
                      );
                  }
                  ui.set_clip(None);
-@@ -5394,6 +5994,7 @@ impl Launcher {
+@@ -5394,6 +6040,7 @@ impl Launcher {
                      content_w + 4.0,
                      (list_bottom - list_top).max(1.0),
                  ]));
@@ -2105,7 +2330,7 @@ index 40ab831..49308af 100644
                  for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
                      let y = list_top + i as f32 * step_y - self.catalog.scroll;
                      if y + card_h < list_top || y > list_bottom {
-@@ -5410,6 +6011,7 @@ impl Launcher {
+@@ -5410,6 +6057,7 @@ impl Launcher {
                          title,
                          sub,
                          ctrl,
@@ -2113,7 +2338,7 @@ index 40ab831..49308af 100644
                      );
                  }
                  ui.set_clip(None);
-@@ -5666,6 +6268,48 @@ impl Launcher {
+@@ -5666,6 +6314,52 @@ impl Launcher {
                  }
                  .into();
              }
@@ -2139,6 +2364,10 @@ index 40ab831..49308af 100644
 +                }
 +                .into();
 +            }
++            Some(Action::OpenRendererPage) => {
++                self.renderer_open = true;
++                self.anim.trigger_page_transition();
++            }
 +            Some(Action::OpenGfxPage) => {
 +                self.gfx_open = true;
 +                self.catalog.scroll = 0.0;
@@ -2162,7 +2391,7 @@ index 40ab831..49308af 100644
              Some(Action::ToggleMaxFpsMode) => {
                  self.catalog.config.max_fps_mode = !self.catalog.config.max_fps_mode;
                  if self.catalog.config.max_fps_mode {
-@@ -6603,6 +7247,14 @@ impl Launcher {
+@@ -6603,6 +7297,14 @@ impl Launcher {
                  self.catalog.config.save(&self.home)?;
                  self.catalog.status = "Theme reset to Horizon default (Obsidian Violet).".into();
              }
@@ -2178,24 +2407,26 @@ index 40ab831..49308af 100644
                  self.anim.intro_done = true;
              }
 diff --git a/crates/horizon-client/src/ha_launcher/mod.rs b/crates/horizon-client/src/ha_launcher/mod.rs
-index 563505c..a98cd5f 100644
+index 563505c..1473937 100644
 --- a/crates/horizon-client/src/ha_launcher/mod.rs
 +++ b/crates/horizon-client/src/ha_launcher/mod.rs
-@@ -27,6 +27,8 @@ pub(crate) mod native_ime;
+@@ -27,6 +27,10 @@ pub(crate) mod native_ime;
  pub(crate) mod platform;
  pub(crate) mod search_queue;
  pub(crate) mod shader_catalog;
 +/// The launcher's two shells, and the one the player picked (`Config::skin`).
 +pub(crate) mod ui_skin;
++/// The in-game sidebar (ZL2): frame generation, resolution and a way back to the launcher.
++pub(crate) mod zl2_ingame;
  // Horizon's desktop launcher's catalog search, downloads and skins, as Horizon Android shared them
  // (launcher/src at v0.7.8).
  pub(crate) mod browser;
 diff --git a/crates/horizon-client/src/ha_launcher/skin_zl2.rs b/crates/horizon-client/src/ha_launcher/skin_zl2.rs
 new file mode 100644
-index 0000000..72ffc5e
+index 0000000..7ac2ac2
 --- /dev/null
 +++ b/crates/horizon-client/src/ha_launcher/skin_zl2.rs
-@@ -0,0 +1,1322 @@
+@@ -0,0 +1,1362 @@
 +//! The ZL2 shell: ZalithLauncher 2's Material 3 Expressive layout, drawn with this launcher's
 +//! own `Ui` primitives.
 +//!
@@ -2213,10 +2444,14 @@ index 0000000..72ffc5e
 +//! theme, so the skin works with all of them, light or dark.
 +//!
 +//! The same goes for time (ZL2's `SwapTimeline.kt` and `_Easing.kt`): the new page's blocks
-+//! arrive 25 ms one behind the other over 350 ms with `EnterTranslateEasing` (a fast-out curve
-+//! mixed with an overshoot), and fade in over the shorter 200 ms of that. `AnimState` keeps no
-+//! page age, so the home page times its own entrance here. The top bar's pill takes 220 ms of
-+//! `ease_out_fluent` to travel between destinations, and the dock 260 ms to cross the page.
++//! arrive 25 ms one behind the other over 350 ms with `EnterTranslateEasing` — five sixteenths of
++//! the fast-out curve and eleven sixteenths of `EaseOutBack(3)` — and fade in over the shorter
++//! 200 ms of that. `AnimState` keeps no page age, so the home page times its own entrance here;
++//! the outgoing page's 110 ms exit and the 30 ms gap after it need the launcher to keep drawing
++//! the old page, which a skin cannot, so they are constants here for that caller. The top bar's
++//! pill takes 220 ms of `ease_out_fluent` to travel between destinations, and the dock 260 ms to
++//! cross the page. Every press shrinks its control to 98% (an inset rectangle; this API has no
++//! transform) under a white 8% wash.
 +use super::Launcher;
 +use super::pages::Action;
 +use super::*;
@@ -2252,8 +2487,9 @@ index 0000000..72ffc5e
 +const HOME_TOP: f32 = 56.0;
 +/// Between two cards of the content column.
 +const HOME_GAP: f32 = 12.0;
-+/// The action dock is 3/10 of the content row (`ContentWeight 7 : ActionMenuWeight 3`), with a
-+/// 16 dp gutter between it and the cards: `(screen - 48) * 0.3` wide.
++/// The action dock is 3/10 of the screen (`ContentWeight 7 : ActionMenuWeight 3`), kept between
++/// 180 and 320 dp so it stays usable on a phone and does not swallow a tablet; 16 dp of gutter
++/// separates it from the cards.
 +const DOCK_SPLIT: f32 = 0.3;
 +const DOCK_GAP: f32 = 16.0;
 +/// ZL2's grouped cards: 4 dp inside the outer card, 2 dp between the blocks.
@@ -2270,8 +2506,19 @@ index 0000000..72ffc5e
 +const WORLD_SCAN: Duration = Duration::from_secs(20);
 +
 +// ---- ZL2's motion, in seconds (`SwapTimeline.kt` at its default 1.0x speed) ----
-+/// The exit window: 70 ms for the old page to get out of the way (`EXIT_ITEM`).
-+const MOTION_SHORT: f32 = 0.07;
++/// The old page's exit: each block takes 70 ms to leave (`EXIT_ITEM`), 15 ms behind the one
++/// before it, that stagger capped at 40 ms — so the whole exit is 110 ms (`EXIT_WINDOW`).
++const MOTION_EXIT_ITEM: f32 = 0.07;
++/// The stagger of the exit, and its cap. A page swap here replaces the page with a hard cut, so
++/// the skin never gets to draw the outgoing one; the numbers stay for the caller that keeps it.
++#[allow(dead_code)]
++const MOTION_EXIT_STAGGER: f32 = 0.015;
++#[allow(dead_code)]
++const MOTION_EXIT_STAGGER_CAP: f32 = 0.04;
++const MOTION_EXIT_WINDOW: f32 = MOTION_EXIT_ITEM + MOTION_EXIT_STAGGER_CAP;
++/// The 30 ms of empty page between the exit and the entrance (`GAP`), also the caller's to use.
++#[allow(dead_code)]
++const MOTION_GAP: f32 = 0.03;
 +/// The entrance: 350 ms of travel for each new block (`ENTER_ITEM`); the longest window of the
 +/// three, which is why it is not the one called `MOTION_LONG`.
 +const MOTION_MEDIUM: f32 = 0.35;
@@ -2284,9 +2531,9 @@ index 0000000..72ffc5e
 +const MOTION_STAGGER_CAP: f32 = 0.25;
 +/// How far below its place an entering block starts, in dp, and travels up from.
 +const ENTER_RISE: f32 = 16.0;
-+/// A dialog's scrim is at full strength this far into its entrance: ZL2's 70 ms exit against
-+/// its 350 ms enter, so the page is covered while the card is still growing.
-+const MODAL_SCRIM_AT: f32 = MOTION_SHORT / MOTION_MEDIUM;
++/// A dialog's scrim is at full strength this far into its entrance: ZL2's 110 ms exit window
++/// against its 350 ms enter, so the page is covered while the card is still growing.
++const MODAL_SCRIM_AT: f32 = MOTION_EXIT_WINDOW / MOTION_MEDIUM;
 +
 +/// Where the action dock is parked. ZL2's `ActionMenuSide`: `END` on a left-to-right screen is
 +/// the right-hand column the home page starts with.
@@ -2567,16 +2814,15 @@ index 0000000..72ffc5e
 +        // The left slot: ZL2 puts the launcher's identity there; here the mark doubles as this
 +        // launcher's one menu (the touch-control editor).
 +        let logo = [TOP_INSET, (TOP_H - 32.0) * 0.5, 32.0, 32.0];
-+        if self.holding(ui, logo) {
-+            ui.rounded(logo[0], logo[1], logo[2], logo[3], 10.0, th.surface);
++        let held = self.holding(ui, logo);
++        let [lx, ly, lw, lh] = if held { pressed_rect(logo) } else { logo };
++        if held {
++            ui.rounded(lx, ly, lw, lh, 10.0, th.surface);
 +        }
-+        ui.icon(
-+            Icon::HorizonLogo,
-+            logo[0] + 7.0,
-+            logo[1] + 7.0,
-+            18.0,
-+            th.accent,
-+        );
++        ui.icon(Icon::HorizonLogo, lx + 7.0, ly + 7.0, 18.0, th.accent);
++        if held {
++            press_wash(ui, [lx, ly, lw, lh], 10.0);
++        }
 +        self.targets.push((logo, Action::OpenControlEditor));
 +
 +        // The right slot: who is playing. A tap opens the account page, as the old header did.
@@ -2641,24 +2887,16 @@ index 0000000..72ffc5e
 +            let iw = widths[i];
 +            let expanded = (1.0 - (i as f32 - at).abs()).clamp(0.0, 1.0);
 +            let rect = [x, y, iw, TOP_ITEM_H];
++            let held = self.holding(ui, rect);
++            let [bx, by, bw, bh] = if held { pressed_rect(rect) } else { rect };
 +            if expanded > 0.01 {
 +                ui.rounded(
-+                    x,
-+                    y,
-+                    iw,
-+                    TOP_ITEM_H,
-+                    TOP_ITEM_H * 0.5,
++                    bx,
++                    by,
++                    bw,
++                    bh,
++                    bh * 0.5,
 +                    fade(th.surface_selected, expanded),
-+                );
-+            }
-+            if self.holding(ui, rect) {
-+                ui.rounded(
-+                    x,
-+                    y,
-+                    iw,
-+                    TOP_ITEM_H,
-+                    TOP_ITEM_H * 0.5,
-+                    rgba(255, 255, 255, 26),
 +                );
 +            }
 +            let pad = 7.0 + 5.0 * expanded;
@@ -2667,13 +2905,7 @@ index 0000000..72ffc5e
 +            } else {
 +                th.text_muted
 +            };
-+            ui.icon(
-+                *icon,
-+                x + pad,
-+                y + (TOP_ITEM_H - TOP_ICON) * 0.5,
-+                TOP_ICON,
-+                fg,
-+            );
++            ui.icon(*icon, bx + pad, by + (bh - TOP_ICON) * 0.5, TOP_ICON, fg);
 +            // The label only appears once the pill is most of the way open, so a half-open item
 +            // never shows a clipped word.
 +            if expanded > 0.6 {
@@ -2681,19 +2913,22 @@ index 0000000..72ffc5e
 +                    Face::Medium,
 +                    12.0,
 +                    *label,
-+                    (iw - pad * 2.0 - TOP_ICON - 6.0).max(4.0),
++                    (bw - pad * 2.0 - TOP_ICON - 6.0).max(4.0),
 +                );
 +                let alpha = ((expanded - 0.6) / 0.4).clamp(0.0, 1.0);
-+                ui.clipped(rect, |ui| {
++                ui.clipped([bx, by, bw, bh], |ui| {
 +                    ui.text(
 +                        Face::Medium,
 +                        12.0,
-+                        x + pad + TOP_ICON + 6.0,
-+                        y + (TOP_ITEM_H - 12.0 * 1.45) * 0.5,
++                        bx + pad + TOP_ICON + 6.0,
++                        by + (bh - 12.0 * 1.45) * 0.5,
 +                        fade(th.accent, alpha),
 +                        &text,
 +                    );
 +                });
++            }
++            if held {
++                press_wash(ui, [bx, by, bw, bh], bh * 0.5);
 +            }
 +            self.targets.push((rect, Action::Page(*page)));
 +            x += iw + TOP_GAP;
@@ -2714,7 +2949,7 @@ index 0000000..72ffc5e
 +    /// its own. On a portrait screen the dock becomes one row under the cards.
 +    pub(super) fn draw_zl2_home(&mut self, ui: &mut Ui, _x: f32, _w: f32, h: f32, slide_y: f32) {
 +        let x = HOME_INSET;
-+        let w = (ui.w - HOME_INSET * 2.0).max(160.0);
++        let w = (ui.w - HOME_INSET * 2.0).clamp(120.0, ui.w.max(120.0));
 +        let top = HOME_TOP + slide_y;
 +        let avail = (h - top - 14.0).max(120.0);
 +        let age = home_enter_age(self.anim.page_fade);
@@ -2724,9 +2959,8 @@ index 0000000..72ffc5e
 +            self.draw_zl2_cards(ui, x, top, w, cards_h, age);
 +            self.draw_zl2_dock_row(ui, x, top + cards_h + HOME_GAP, w, dock_h, age);
 +        } else {
-+            let inner = (w - DOCK_GAP).max(0.0);
-+            let dock_w = inner * DOCK_SPLIT;
-+            let cards_w = (inner - dock_w).max(120.0);
++            let dock_w = (ui.w * DOCK_SPLIT).clamp(180.0, 320.0);
++            let cards_w = (w - dock_w - DOCK_GAP).max(120.0);
 +            // 0 = dock on the right, 1 = on the left. Both columns keep their width and slide
 +            // past each other with the 16 dp gutter intact, so no card ever re-wraps mid-slide.
 +            let t = dock_t();
@@ -2852,56 +3086,36 @@ index 0000000..72ffc5e
 +        let profile_rect = [x + pad + btn_w + 10.0, btn_y, 118.0, btn_h];
 +        let profile_fits = profile_rect[0] + profile_rect[2] <= x + w - pad;
 +        if self.launching {
++            let held = self.holding(ui, play_rect);
++            let [px, py, pw, ph] = if held {
++                pressed_rect(play_rect)
++            } else {
++                play_rect
++            };
++            ui.rounded(px, py, pw, ph, 20.0, fade(th.accent_soft, alpha));
++            ui.stroke_rounded(px, py, pw, ph, 20.0, 1.6, fade(th.accent, alpha));
++            let bar_w = (pw - 28.0).max(40.0);
 +            ui.rounded(
-+                play_rect[0],
-+                btn_y,
-+                btn_w,
-+                btn_h,
-+                22.0,
-+                fade(th.accent_soft, alpha),
-+            );
-+            ui.stroke_rounded(
-+                play_rect[0],
-+                btn_y,
-+                btn_w,
-+                btn_h,
-+                22.0,
-+                1.6,
-+                fade(th.accent, alpha),
-+            );
-+            let bar_w = (btn_w - 28.0).max(40.0);
-+            ui.rounded(
-+                x + pad + 14.0,
-+                btn_y + 30.0,
++                px + 14.0,
++                py + 30.0,
 +                bar_w,
 +                4.0,
 +                2.0,
 +                fade(th.surface_dim, alpha),
 +            );
 +            let sw = (bar_w * 0.36).clamp(24.0, bar_w);
-+            let sx = x + pad + 14.0 + (bar_w - sw) * self.anim.shimmer_phase.clamp(0.0, 1.0);
-+            ui.rounded(sx, btn_y + 30.0, sw, 4.0, 2.0, fade(th.accent, alpha));
++            let sx = px + 14.0 + (bar_w - sw) * self.anim.shimmer_phase.clamp(0.0, 1.0);
++            ui.rounded(sx, py + 30.0, sw, 4.0, 2.0, fade(th.accent, alpha));
 +            ui.centered_fit(
 +                Face::SemiBold,
 +                14.5,
-+                [x + pad + 12.0, btn_y + 2.0, btn_w - 24.0, 24.0],
++                [px + 12.0, py + 2.0, pw - 24.0, 24.0],
 +                fade(th.text_primary, alpha),
 +                "Starting…",
 +            );
-+        } else if alpha < 0.999 {
-+            // The shared button painter draws at full strength (the Classic skin uses it too),
-+            // so while the card is still fading these stand-ins keep its opacity unbroken until
-+            // the entrance lands. The targets are live either way.
-+            entrance_pill(ui, play_rect, true, alpha);
-+            if profile_fits {
-+                entrance_pill(ui, profile_rect, false, alpha);
-+            }
-+            self.targets.push((play_rect, Action::Play));
-+            if profile_fits {
-+                self.targets.push((profile_rect, Action::Profile));
-+            }
 +        } else {
-+            super::pages::button(
++            let held = self.holding(ui, play_rect);
++            zl2_button(
 +                ui,
 +                &mut self.targets,
 +                play_rect,
@@ -2914,20 +3128,22 @@ index 0000000..72ffc5e
 +                },
 +                Action::Play,
 +                true,
++                alpha,
++                held,
 +            );
 +            if profile_fits {
-+                super::pages::button(
++                let held = self.holding(ui, profile_rect);
++                zl2_button(
 +                    ui,
 +                    &mut self.targets,
 +                    profile_rect,
 +                    &format!("Profile {}", self.catalog.config.profile + 1),
 +                    Action::Profile,
 +                    false,
++                    alpha,
++                    held,
 +                );
 +            }
-+        }
-+        if self.holding(ui, [x, y, w, h]) {
-+            ui.rounded(x, y, w, h, radius, rgba(255, 255, 255, 20));
 +        }
 +    }
 +
@@ -2936,9 +3152,9 @@ index 0000000..72ffc5e
 +    fn draw_zl2_version(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32, h: f32, age: f32) {
 +        let th = crate::ha_launcher::client::ui_theme::active_theme();
 +        let (alpha, rise) = reveal(age, 1);
-+        let y = y + rise;
-+        let w = w.max(0.0);
-+        let h = h.max(0.0);
++        let rect = [x, y + rise, w.max(0.0), h.max(0.0)];
++        let held = self.holding(ui, rect);
++        let [x, y, w, h] = if held { pressed_rect(rect) } else { rect };
 +        let radius = LauncherSkin::ZL2_CARD_RADIUS;
 +        ui.rounded(x, y, w, h, radius, fade(th.surface, alpha));
 +        ui.border(x, y, w, h, radius, fade(th.border, alpha));
@@ -2976,10 +3192,10 @@ index 0000000..72ffc5e
 +            12.0,
 +            fade(th.text_muted, alpha),
 +        );
-+        if self.holding(ui, [x, y, w, h]) {
-+            ui.rounded(x, y, w, h, radius, rgba(255, 255, 255, 20));
++        if held {
++            press_wash(ui, [x, y, w, h], radius);
 +        }
-+        self.targets.push(([x, y, w, h], Action::Profile));
++        self.targets.push((rect, Action::Profile));
 +    }
 +
 +    /// The profile's most recently played worlds, as a grouped card. Drawn only when there are
@@ -3009,12 +3225,12 @@ index 0000000..72ffc5e
 +            }
 +            let top = y + 28.0;
 +            let room = (h - 28.0 - GROUP_PAD).max(0.0);
-+            let count = (((room + 2.0) / 46.0).floor() as usize).clamp(1, worlds.len().min(3));
-+            let row_h = ((room - (count as f32 - 1.0) * 2.0) / count as f32).clamp(30.0, 48.0);
++            let count = (((room + 2.0) / 56.0).floor() as usize).clamp(1, worlds.len().min(3));
++            let row_h = ((room - (count as f32 - 1.0) * 2.0) / count as f32).clamp(30.0, 64.0);
 +            for (i, world) in worlds.iter().take(count).enumerate() {
 +                let row_y = top + i as f32 * (row_h + 2.0);
 +                let row_r = if count == 1 || i == 0 || i == count - 1 {
-+                    18.0
++                    16.0
 +                } else {
 +                    LauncherSkin::ZL2_INNER_RADIUS
 +                };
@@ -3074,7 +3290,7 @@ index 0000000..72ffc5e
 +                y + GROUP_PAD,
 +                inner_w,
 +                head_h,
-+                20.0,
++                16.0,
 +                fade(th.surface_bright, alpha),
 +            );
 +            let title = ui.fit_text(Face::Medium, 11.0, "ACTIONS", (inner_w - 52.0).max(24.0));
@@ -3103,39 +3319,40 @@ index 0000000..72ffc5e
 +            {
 +                dock_flip();
 +            }
-+            if self.holding(ui, swap) {
-+                ui.rounded(
-+                    swap[0],
-+                    swap[1],
-+                    swap[2],
-+                    swap[3],
-+                    14.0,
-+                    fade(th.surface_selected, alpha),
-+                );
++            let held = self.holding(ui, swap);
++            let [sx, sy, sw, sh] = if held { pressed_rect(swap) } else { swap };
++            if held {
++                ui.rounded(sx, sy, sw, sh, 14.0, fade(th.surface_selected, alpha));
 +            }
++            let arrow_y = sy + (sh - 10.0) * 0.5;
 +            ui.icon(
 +                Icon::ArrowLeft,
-+                swap[0] + 3.0,
-+                swap[1] + 9.0,
++                sx + 3.0,
++                arrow_y,
 +                10.0,
 +                fade(th.accent, alpha),
 +            );
 +            ui.icon(
 +                Icon::ArrowRight,
-+                swap[0] + 15.0,
-+                swap[1] + 9.0,
++                sx + 15.0,
++                arrow_y,
 +                10.0,
 +                fade(th.accent, alpha),
 +            );
++            if held {
++                press_wash(ui, [sx, sy, sw, sh], 14.0);
++            }
 +
 +            let top = y + GROUP_PAD + head_h + LauncherSkin::ZL2_GROUP_GAP;
 +            let room = (y + h - GROUP_PAD - top).max(0.0);
 +            let gap = LauncherSkin::ZL2_GROUP_GAP;
-+            let tile_h = ((room - gap * 4.0) / 5.0).max(0.0);
++            let tile_h = ((room - gap * 4.0) / 5.0).clamp(0.0, 104.0);
++            let stack = tile_h * 5.0 + gap * 4.0;
++            let stack_top = top + ((room - stack) * 0.5).max(0.0);
 +            if tile_h >= 26.0 {
 +                for (i, (icon, wide, narrow, action)) in DOCK_ITEMS.iter().enumerate() {
 +                    let row_r = if i == 0 || i == 4 {
-+                        20.0
++                        16.0
 +                    } else {
 +                        LauncherSkin::ZL2_INNER_RADIUS
 +                    };
@@ -3143,7 +3360,7 @@ index 0000000..72ffc5e
 +                    self.draw_zl2_dock_tile(
 +                        ui,
 +                        inner_x,
-+                        top + i as f32 * (tile_h + gap) + rise,
++                        stack_top + i as f32 * (tile_h + gap) + rise,
 +                        inner_w,
 +                        tile_h,
 +                        *icon,
@@ -3218,8 +3435,9 @@ index 0000000..72ffc5e
 +        compact: bool,
 +    ) {
 +        let th = crate::ha_launcher::client::ui_theme::active_theme();
-+        let w = w.max(0.0);
-+        let h = h.max(0.0);
++        let rect = [x, y, w.max(0.0), h.max(0.0)];
++        let held = self.holding(ui, rect);
++        let [x, y, w, h] = if held { pressed_rect(rect) } else { rect };
 +        ui.rounded(x, y, w, h, radius, fade(th.surface_bright, alpha));
 +        if compact {
 +            let icon_size = 20.0f32.min(h * 0.34);
@@ -3259,10 +3477,10 @@ index 0000000..72ffc5e
 +                &text,
 +            );
 +        }
-+        if self.holding(ui, [x, y, w, h]) {
-+            ui.rounded(x, y, w, h, radius, rgba(255, 255, 255, 26));
++        if held {
++            press_wash(ui, [x, y, w, h], radius);
 +        }
-+        self.targets.push(([x, y, w, h], action));
++        self.targets.push((rect, action));
 +    }
 +
 +    /// ZL2's dialog over the whole screen (`w` and `h` in dp): a scrim, then a 28 dp card (360 dp
@@ -3292,8 +3510,8 @@ index 0000000..72ffc5e
 +        let alpha = enter.clamp(0.0, 1.0);
 +        let scale = 0.92 + 0.08 * enter;
 +
-+        // The scrim is the layer underneath going down first: full black a fifth of the way in,
-+        // ZL2's 70 ms exit against its 350 ms enter.
++        // The scrim is the layer underneath going down first: full black about a third of the
++        // way in, ZL2's 110 ms exit window against its 350 ms enter.
 +        let scrim = ease_out_fluent((t / MODAL_SCRIM_AT.max(0.001)).clamp(0.0, 1.0));
 +        ui.fill(0.0, 0.0, w, h, rgba(0, 0, 0, (110.0 * scrim).round() as u8));
 +
@@ -3401,13 +3619,48 @@ index 0000000..72ffc5e
 +    }
 +}
 +
-+/// A hero button while the hero is still fading in: `pages::button` paints at full strength (the
-+/// Classic skin shares it), so a stand-in of the same shape and tint keeps the card's opacity
-+/// unbroken until the entrance lands.
-+fn entrance_pill(ui: &mut Ui, rect: [f32; 4], accent: bool, alpha: f32) {
++/// ZL2 presses a button by scaling it to 98% (`ScalingActionButton`): this drawing API has no
++/// transform, so the same cue is the rectangle pulled 1% in on every side. Only the drawing
++/// shrinks — the hit target stays the full rect, so a finger on the edge never loses the control.
++fn pressed_rect([x, y, w, h]: [f32; 4]) -> [f32; 4] {
++    let (w, h) = (w.max(0.0), h.max(0.0));
++    let (dx, dy) = (w * 0.01, h * 0.01);
++    [
++        x + dx,
++        y + dy,
++        (w - dx * 2.0).max(0.0),
++        (h - dy * 2.0).max(0.0),
++    ]
++}
++
++/// The white 8% a held control takes over its fill.
++fn press_wash(ui: &mut Ui, rect: [f32; 4], radius: f32) {
++    ui.rounded(
++        rect[0],
++        rect[1],
++        rect[2].max(0.0),
++        rect[3].max(0.0),
++        radius,
++        rgba(255, 255, 255, 20),
++    );
++}
++
++/// One of the home page's buttons: the 20 dp-cornered accent pill ZL2 uses for its primary
++/// action and the brighter card colour for the secondary one, at the entrance's opacity and with
++/// the press cue.
++#[allow(clippy::too_many_arguments)]
++fn zl2_button(
++    ui: &mut Ui,
++    targets: &mut Vec<([f32; 4], Action)>,
++    rect: [f32; 4],
++    label: &str,
++    action: Action,
++    accent: bool,
++    alpha: f32,
++    held: bool,
++) {
 +    let th = crate::ha_launcher::client::ui_theme::active_theme();
-+    let [x, y, w, h] = rect;
-+    // The same corners as `pages`' ZL2 button, so the stand-in and the real one agree.
++    let [x, y, w, h] = if held { pressed_rect(rect) } else { rect };
 +    let radius = 20.0f32.min(h * 0.5);
 +    ui.rounded(
 +        x,
@@ -3420,6 +3673,24 @@ index 0000000..72ffc5e
 +    if !accent {
 +        ui.border(x, y, w, h, radius, fade(th.border, alpha));
 +    }
++    ui.centered_fit(
++        Face::Medium,
++        (h * 0.32).clamp(11.0, 14.5),
++        [x, y, w, h],
++        fade(
++            if accent {
++                th.on_accent
++            } else {
++                th.text_primary
++            },
++            alpha,
++        ),
++        label,
++    );
++    if held {
++        press_wash(ui, [x, y, w, h], radius);
++    }
++    targets.push((rect, action));
 +}
 +
 +/// One action of [`Launcher::zl2_dialog`]: the accent fill ZL2 gives a dialog's confirm, the
@@ -3435,7 +3706,7 @@ index 0000000..72ffc5e
 +) {
 +    let th = crate::ha_launcher::client::ui_theme::active_theme();
 +    let [x, y, w, h] = rect;
-+    let radius = (h * 0.45).clamp(0.0, 22.0);
++    let radius = 20.0f32.min(h * 0.5);
 +    ui.rounded(
 +        x,
 +        y,
@@ -3520,10 +3791,10 @@ index 0000000..72ffc5e
 +}
 diff --git a/crates/horizon-client/src/ha_launcher/ui_skin.rs b/crates/horizon-client/src/ha_launcher/ui_skin.rs
 new file mode 100644
-index 0000000..e581d4e
+index 0000000..a9eee42
 --- /dev/null
 +++ b/crates/horizon-client/src/ha_launcher/ui_skin.rs
-@@ -0,0 +1,186 @@
+@@ -0,0 +1,197 @@
 +//! The launcher's two shells.
 +//!
 +//! [`LauncherSkin::Classic`] is Horizon Android's own layout: the wide labelled sidebar on the
@@ -3583,8 +3854,8 @@ index 0000000..e581d4e
 +    }
 +
 +    /// **Deprecated: ZL2 has no navigation rail.** Kept so the call site the lead still owns
-+    /// (`launcher_pages.rs`'s `content_x`) keeps compiling; it now reports 0 dp, which puts the
-+    /// Classic sidebarless pages where they already are. Delete the call with the rail.
++    /// (`launcher_pages.rs`'s `content_x`) keeps compiling; it now reports 0 dp, so that call
++    /// lands on `14 dp` until it is replaced by [`ZL2_CONTENT_INSET`]. Delete it with the rail.
 +    pub fn rail_width(self) -> f32 {
 +        match self {
 +            Self::Classic => 0.0,
@@ -3618,6 +3889,17 @@ index 0000000..e581d4e
 +        // ZL2 is a top bar, not a rail: its page margin is the only horizontal chrome.
 +        assert_eq!(LauncherSkin::Zl2.rail_width(), 0.0);
 +        assert_eq!(LauncherSkin::Zl2.header_height(), 40.0);
++    }
++
++    #[test]
++    fn zl2_easing_lands_on_one_and_overshoots_on_the_way() {
++        // ZL2's EaseOutBack(3) is 1 at both ends and ≈1.26 past the middle; the entrance mix
++        // must land exactly so a block does not stay a hair off its place.
++        assert!((ease_out_back(0.0)).abs() < 1e-6);
++        assert!((ease_out_back(1.0) - 1.0).abs() < 1e-6);
++        assert!(ease_out_back(0.55) > 1.2 && ease_out_back(0.55) < 1.3);
++        assert!((enter_translate(1.0) - 1.0).abs() < 1e-5);
++        assert!((stagger(10.0, 0) - 1.0).abs() < 1e-5);
 +    }
 +
 +    #[test]
@@ -5187,7 +5469,7 @@ index 0000000..bd5293a
 +}
 diff --git a/crates/horizon-client/src/ha_launcher/zl2_ingame.rs b/crates/horizon-client/src/ha_launcher/zl2_ingame.rs
 new file mode 100644
-index 0000000..2467bcc
+index 0000000..baa5fe6
 --- /dev/null
 +++ b/crates/horizon-client/src/ha_launcher/zl2_ingame.rs
 @@ -0,0 +1,1160 @@
@@ -5602,9 +5884,9 @@ index 0000000..2467bcc
 +                Ok(())
 +            }
 +            InGameAction::BackToLauncher => {
++                // Never leave the world here: the game saves it first, then the app starts in the
++                // launcher (as the pause menu's Launcher button does).
 +                self.exit = true;
-+                #[cfg(target_os = "android")]
-+                crate::ha_launcher::back_to_launcher();
 +                Ok(())
 +            }
 +            InGameAction::ToggleFrameGen => self.change(|g| {
@@ -6353,10 +6635,10 @@ index 0000000..2467bcc
 +}
 diff --git a/crates/horizon-client/src/ha_launcher/zl2_layout.rs b/crates/horizon-client/src/ha_launcher/zl2_layout.rs
 new file mode 100644
-index 0000000..fc3bd66
+index 0000000..155c26e
 --- /dev/null
 +++ b/crates/horizon-client/src/ha_launcher/zl2_layout.rs
-@@ -0,0 +1,464 @@
+@@ -0,0 +1,468 @@
 +//! Adaptive layout metrics for the ZL2 launcher: the one place that answers "how much room is
 +//! there, and what still fits in it" for every screen the launcher can run on.
 +//!
@@ -6742,10 +7024,13 @@ index 0000000..fc3bd66
 +    fn three_screens_lay_out_without_overlap() {
 +        for (i, &(w, h, density)) in SCREENS.iter().enumerate() {
 +            let m = metrics(w, h, density);
-+            let cards = grid(12, &m, w);
++            // What a page passes to `grid`: the screen minus the two page margins.
++            let inner = w - m.pad * 2.0;
++            let cards = grid(12, &m, inner);
 +            let rows = 12usize.div_ceil(usize::from(m.cols));
 +            assert_eq!(cards.len(), 12, "screen {i}: {w}×{h}");
 +            assert!(rows >= 1, "screen {i}: a 12-card grid has no row");
++            assert!(m.pad * 2.0 < w, "screen {i}: the margins eat the screen");
 +
 +            // The rows under the bar must hold at least one row's worth.
 +            let avail = h - m.top_bar_h - m.safe_bottom - 56.0;
@@ -6759,18 +7044,19 @@ index 0000000..fc3bd66
 +                let [x, y, cw, ch] = *card;
 +                assert!(cw > 0.0 && ch > 0.0, "screen {i}: card {a} is empty");
 +                assert!(
-+                    x >= 0.0 && x + cw <= w + 0.001,
-+                    "screen {i}: card {a} leaves the {w} dp width"
++                    x >= 0.0 && x + cw <= inner + 0.001,
++                    "screen {i}: card {a} leaves the {inner} dp content width"
 +                );
 +                assert!(
 +                    y >= 0.0 && y + ch <= bottom + 0.001,
 +                    "screen {i}: card {a} leaves its {bottom} dp grid"
 +                );
 +
-+                // The middle is where a finger lands: it must be inside the screen and the grid.
++                // The middle is where a finger lands: it must be inside the content column and
++                // the grid.
 +                let (cx, cy) = (x + cw * 0.5, y + ch * 0.5);
 +                assert!(
-+                    0.0 < cx && cx < w && cy > 0.0 && cy <= bottom,
++                    0.0 < cx && cx < inner && cy > 0.0 && cy <= bottom,
 +                    "screen {i}: card {a} centre ({cx}, {cy}) is out of bounds"
 +                );
 +
@@ -6819,6 +7105,1016 @@ index 0000000..fc3bd66
 +        let odd = metrics(f32::NAN, f32::INFINITY, f32::NAN);
 +        assert!(odd.cols >= 1 && odd.pad > 0.0 && odd.row_h > 0.0 && odd.dock_w >= 0.0);
 +        assert!(grid(3, &odd, 0.0).is_empty());
++    }
++}
+diff --git a/crates/horizon-client/src/ha_launcher/zl2_renderer.rs b/crates/horizon-client/src/ha_launcher/zl2_renderer.rs
+new file mode 100644
+index 0000000..9009cf6
+--- /dev/null
++++ b/crates/horizon-client/src/ha_launcher/zl2_renderer.rs
+@@ -0,0 +1,1004 @@
++//! The ZL2 shell's "Renderer & Driver" page: a full-screen overlay over the launcher that picks
++//! the launcher's renderer mode, an installed custom Vulkan driver, and says honestly what this
++//! build can and cannot run.
++//!
++//! It follows `zl2_graphics.rs`'s shape: the page paints its own dark backdrop, fixed title bar
++//! and fixed diagnostics footer; only the list of renderers scrolls. The scroll offset and the
++//! press in flight live in this file's thread-local, never in `Catalog::scroll`, so the settings
++//! page underneath keeps its own position and clip.
++//!
++//! Controls are hit-tested here with `[f32; 4]` rectangles in dp, from `Launcher::cursor` and
++//! `Ui::density`. A tap is a press and a release on the same control with less than 12 dp of
++//! travel; a press that travels farther scrolls the list and never fires a control. A row that
++//! cannot work on this build says so and reports [`RendererAction::NotSupported`] instead of
++//! pretending to switch.
++
++use std::{
++    result::Result,
++    time::{Duration, Instant},
++};
++
++use super::Launcher;
++use crate::ha_launcher::catalog::RendererMode;
++use crate::ha_launcher::client::{
++    gfx, gpu_drivers,
++    hud::rgba,
++    ui_theme::{Face, Icon, ResolvedTheme, Ui, active_theme, color},
++};
++
++/// What the renderer page asks the launcher to do; [`Launcher::zl2_renderer_apply`] applies it.
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub(super) enum RendererAction {
++    /// Pick a real renderer mode from `android-launcher.json` (`Config::renderer`).
++    Pick(RendererMode),
++    /// Select the next installed custom Vulkan driver, or the first one when none is selected.
++    PickDriver,
++    /// Go back to the system GPU driver.
++    ClearDriver,
++    /// Leave the page. The caller owns the page-open flag.
++    Close,
++    /// A row this build cannot offer: the static sentence says why.
++    NotSupported(&'static str),
++}
++
++/// The status tag on a row.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Tag {
++    Recommended,
++    Stable,
++    Experimental,
++    Selected,
++    Installed,
++    NotInstalled,
++    Unsupported,
++}
++
++impl Tag {
++    fn text(self) -> &'static str {
++        match self {
++            Tag::Recommended => "Recommended",
++            Tag::Stable => "Stable",
++            Tag::Experimental => "Experimental",
++            Tag::Selected => "Selected",
++            Tag::Installed => "Installed",
++            Tag::NotInstalled => "Not installed",
++            Tag::Unsupported => "Not supported",
++        }
++    }
++}
++
++/// One renderer row, before the live driver state is folded in.
++struct ModeRow {
++    mode: RendererMode,
++    title: &'static str,
++    description: &'static str,
++    tag: Tag,
++}
++
++const MODE_ROWS: [ModeRow; 3] = [
++    ModeRow {
++        mode: RendererMode::Vulkan,
++        title: "Vulkan",
++        description: "Batched draws and fast chunk streaming; the default.",
++        tag: Tag::Recommended,
++    },
++    ModeRow {
++        mode: RendererMode::VulkanCompatibility,
++        title: "Vulkan compatibility",
++        description: "Direct per-section draws; use it if batching misdraws.",
++        tag: Tag::Stable,
++    },
++    ModeRow {
++        mode: RendererMode::OpenGl,
++        title: "OpenGL ES",
++        description: "For older GPUs with ES 3.0; slower, some effects missing.",
++        tag: Tag::Experimental,
++    },
++];
++
++/// Why MobileGlues cannot be picked here. Kept as one sentence for both the row and the status.
++const MOBILE_GLUES_REASON: &str = "MobileGlues is a GLES-on-Vulkan translation layer; this build has no runtime hook to attach it.";
++const NO_DRIVER_REASON: &str =
++    "No custom Vulkan driver is installed. Import a Turnip/PanVK .adpkg in Files first.";
++
++/// The page's dp metrics.
++const HEADER_H: f32 = 54.0;
++const FOOTER_H: f32 = 96.0;
++const LIST_TOP: f32 = HEADER_H + 8.0;
++const PAD: f32 = 14.0;
++const CARD_RADIUS: f32 = 16.0;
++const ROW_GAP: f32 = 8.0;
++const ROW_H: f32 = 78.0;
++const DRIVER_H: f32 = 100.0;
++const BACK_RECT: [f32; 4] = [6.0, 4.0, 48.0, 48.0];
++
++/// A control this frame drew, and what tapping it means.
++#[derive(Clone, Copy)]
++struct Hit {
++    rect: [f32; 4],
++    id: u64,
++    action: RendererAction,
++}
++
++/// A press in progress.
++struct Press {
++    id: Option<u64>,
++    origin: (f32, f32),
++    scroll_at: f32,
++    scrolling: bool,
++    at: Instant,
++}
++
++/// The page's own state, reset when the page is entered again.
++#[derive(Default)]
++struct PageState {
++    scroll: f32,
++    press: Option<Press>,
++    last_draw: Option<Instant>,
++}
++
++thread_local! {
++    static PAGE: std::cell::RefCell<PageState> = std::cell::RefCell::new(PageState::default());
++}
++
++/// Installed custom drivers and which one is selected.
++struct DriverState {
++    drivers: Vec<gpu_drivers::Driver>,
++    selected: Option<usize>,
++}
++
++impl DriverState {
++    fn load() -> Self {
++        let drivers = gpu_drivers::list();
++        let selected_id = gpu_drivers::selected();
++        let selected = selected_id
++            .as_deref()
++            .and_then(|id| drivers.iter().position(|driver| driver.id.as_str() == id));
++        Self { drivers, selected }
++    }
++
++    fn selected_label(&self) -> Option<String> {
++        self.selected
++            .and_then(|index| self.drivers.get(index))
++            .map(|driver| driver.label())
++    }
++
++    /// The driver is only loaded by a Vulkan renderer.
++    fn active(&self, mode: RendererMode) -> bool {
++        self.selected.is_some() && mode != RendererMode::OpenGl
++    }
++}
++
++/// The fixed rectangles of one frame.
++struct PageLayout {
++    x: f32,
++    cw: f32,
++    modes: [[f32; 4]; 3],
++    driver: [f32; 4],
++    driver_pick: Option<[f32; 4]>,
++    driver_clear: Option<[f32; 4]>,
++    mobile: [f32; 4],
++    total: f32,
++}
++
++impl Launcher {
++    /// The Renderer & Driver page over the whole screen. `w` and `h` are the launcher's size in
++    /// dp; `x` is always 0. The page paints its own backdrop, title bar and diagnostics footer,
++    /// scrolls only its list, and returns the control released this frame.
++    pub(super) fn draw_zl2_renderer(
++        &mut self,
++        ui: &mut Ui,
++        w: f32,
++        h: f32,
++    ) -> Option<RendererAction> {
++        let th = active_theme();
++        let w = if w.is_finite() { w.max(1.0) } else { 1.0 };
++        let h = if h.is_finite() { h.max(1.0) } else { 1.0 };
++
++        // This is a layer of its own: the settings page's clip and list must not show through.
++        ui.set_clip(None);
++        self.list_view = None;
++
++        if w < 120.0 || h < 180.0 {
++            ui.fill(0.0, 0.0, w, h, rgba(6, 8, 14, 236));
++            return None;
++        }
++
++        let drivers = DriverState::load();
++        let mode = self.catalog.config.renderer;
++        let now = Instant::now();
++        PAGE.with(|cell| {
++            let mut state = cell.borrow_mut();
++            let stale = state.last_draw.is_none_or(|last| {
++                now.saturating_duration_since(last) > Duration::from_millis(700)
++            });
++            if stale {
++                state.scroll = 0.0;
++                state.press = None;
++            }
++            state.last_draw = Some(now);
++        });
++        let mut scroll = PAGE.with(|cell| cell.borrow().scroll);
++
++        let footer_y = (h - FOOTER_H).max(LIST_TOP + 40.0);
++        let list_bottom = (footer_y - 6.0).max(LIST_TOP + 1.0);
++        let list_h = (list_bottom - LIST_TOP).max(1.0);
++        let list_rect = [0.0, LIST_TOP, w, list_h];
++
++        let mut layout = layout_page(w, scroll, &drivers);
++        let max_scroll = (layout.total - list_h).max(0.0);
++        scroll = scroll.clamp(0.0, max_scroll);
++        layout = layout_page(w, scroll, &drivers);
++        let mut hits = hits_for(&layout, list_rect, &drivers);
++        let back = Hit {
++            rect: BACK_RECT,
++            id: rect_id(BACK_RECT),
++            action: RendererAction::Close,
++        };
++
++        let density = ui.density.max(0.001);
++        let mut pointer = (
++            self.cursor.0 as f32 / density,
++            self.cursor.1 as f32 / density,
++        );
++        if !pointer.0.is_finite() || !pointer.1.is_finite() {
++            pointer = (-1.0, -1.0);
++        }
++        let pressed = self.mouse_down || self.drag.is_some();
++
++        let (action, new_scroll) = PAGE.with(|cell| {
++            let mut state = cell.borrow_mut();
++            let action = update_press(
++                &mut state, pressed, pointer, list_rect, max_scroll, &hits, back, now,
++            );
++            (action, state.scroll)
++        });
++
++        if (new_scroll - scroll).abs() > 0.01 {
++            scroll = new_scroll;
++            layout = layout_page(w, scroll, &drivers);
++            hits = hits_for(&layout, list_rect, &drivers);
++        }
++
++        let active = PAGE.with(|cell| {
++            let state = cell.borrow();
++            state.press.as_ref().and_then(|press| {
++                if press.scrolling {
++                    return None;
++                }
++                let id = press.id?;
++                hits.iter()
++                    .find(|hit| hit.id == id)
++                    .map(|hit| hit.rect)
++                    .or_else(|| (id == back.id).then_some(back.rect))
++            })
++        });
++
++        // Backdrop, title bar, list, then the fixed footer over the list's edge.
++        ui.fill(0.0, 0.0, w, h, rgba(6, 8, 14, 236));
++        draw_header(ui, w, th);
++
++        ui.set_clip(Some([0.0, LIST_TOP, w, list_h]));
++        draw_list(ui, &layout, &drivers, mode, th);
++        draw_scrollbar(ui, &layout, scroll, max_scroll, list_h, th);
++        ui.set_clip(None);
++
++        let diagnostics = self.renderer_diagnostics();
++        draw_footer(ui, w, h, layout.x, layout.cw, footer_y, &diagnostics, th);
++
++        if let Some(rect) = active {
++            ui.rounded(
++                rect[0],
++                rect[1],
++                rect[2],
++                rect[3],
++                12.0,
++                rgba(255, 255, 255, 26),
++            );
++        }
++
++        action
++    }
++
++    /// Applies one [`RendererAction`]. Renderer and driver changes apply on the next game start;
++    /// the custom driver is loaded by Android before the renderer starts.
++    pub(super) fn zl2_renderer_apply(&mut self, action: RendererAction) -> Result<(), String> {
++        match action {
++            RendererAction::Pick(mode) => {
++                self.catalog.config.renderer = mode;
++                self.catalog.config.save(&self.home)?;
++                self.catalog.config.apply_renderer_to_game(&self.home);
++                self.catalog.status = format!(
++                    "Renderer set to {} (applies on the next launch).",
++                    mode_name(mode)
++                );
++                Ok(())
++            }
++            RendererAction::PickDriver => {
++                let message = self.pick_custom_driver()?;
++                self.catalog.status = message;
++                Ok(())
++            }
++            RendererAction::ClearDriver => {
++                gpu_drivers::select("");
++                if gpu_drivers::selected().is_some() {
++                    return Err("Could not clear the custom Vulkan driver.".to_owned());
++                }
++                self.catalog.status =
++                    "Custom Vulkan driver cleared; the system GPU driver will be used.".to_owned();
++                Ok(())
++            }
++            // The caller owns the page-open flag: there is no field here to clear.
++            RendererAction::Close => Ok(()),
++            RendererAction::NotSupported(reason) => {
++                self.catalog.status = reason.to_owned();
++                Ok(())
++            }
++        }
++    }
++
++    /// Selects the next installed custom driver (the first when none is selected), and switches
++    /// an OpenGL ES renderer to Vulkan, because only Vulkan loads a custom driver.
++    fn pick_custom_driver(&mut self) -> Result<String, String> {
++        let drivers = gpu_drivers::list();
++        let selected_id = gpu_drivers::selected();
++        let selected = selected_id
++            .as_deref()
++            .and_then(|id| drivers.iter().position(|driver| driver.id.as_str() == id));
++        let next = next_driver_index(drivers.len(), selected)
++            .and_then(|index| drivers.get(index))
++            .ok_or_else(|| NO_DRIVER_REASON.to_owned())?;
++        let id = next.id.clone();
++        let label = next.label();
++        gpu_drivers::select(&id);
++        if gpu_drivers::selected().as_deref() != Some(id.as_str()) {
++            return Err(format!(
++                "Could not select the custom Vulkan driver '{label}'."
++            ));
++        }
++
++        let mut message = format!("Custom Vulkan driver: {label} (applies next launch).");
++        if self.catalog.config.renderer == RendererMode::OpenGl {
++            self.catalog.config.renderer = RendererMode::Vulkan;
++            self.catalog.config.save(&self.home)?;
++            self.catalog.config.apply_renderer_to_game(&self.home);
++            message.push_str(" Renderer switched to Vulkan.");
++        }
++        Ok(message)
++    }
++}
++
++/// The next driver index: none for an empty list, the first when nothing is selected, otherwise
++/// the one after the selected driver, wrapping. No division unless the list is non-empty.
++fn next_driver_index(len: usize, selected: Option<usize>) -> Option<usize> {
++    if len == 0 {
++        return None;
++    }
++    Some(selected.map_or(0, |index| (index + 1) % len))
++}
++
++/// A renderer mode's own name, shorter than `RendererMode::label`.
++fn mode_name(mode: RendererMode) -> &'static str {
++    match mode {
++        RendererMode::Vulkan => "Vulkan",
++        RendererMode::VulkanCompatibility => "Vulkan compatibility",
++        RendererMode::OpenGl => "OpenGL ES",
++    }
++}
++
++/// wgpu's backend name as a person reads it.
++fn api_label(backend: &str) -> &'static str {
++    match backend {
++        "Vulkan" => "Vulkan",
++        "Gl" => "OpenGL ES",
++        "Metal" => "Metal",
++        "Dx12" => "Direct3D 12",
++        "BrowserWebGpu" => "WebGPU",
++        _ => "Other",
++    }
++}
++
++/// The list's rectangles at a scroll offset.
++fn layout_page(w: f32, scroll: f32, drivers: &DriverState) -> PageLayout {
++    let margin = if w >= 600.0 { 20.0 } else { 12.0 };
++    let cw = (w - margin * 2.0).clamp(1.0, 640.0);
++    let x = (w - cw) * 0.5;
++    let inner = (cw - PAD * 2.0).max(1.0);
++    let top = LIST_TOP - scroll;
++
++    let mut modes = [[0.0; 4]; 3];
++    for (index, rect) in modes.iter_mut().enumerate() {
++        *rect = [x, top + index as f32 * (ROW_H + ROW_GAP), cw, ROW_H];
++    }
++    let driver_y = top + 3.0 * (ROW_H + ROW_GAP);
++    let driver = [x, driver_y, cw, DRIVER_H];
++    let driver_pick = (!drivers.drivers.is_empty()).then_some([
++        x + PAD,
++        driver_y + 68.0,
++        (inner * 0.45).clamp(96.0, 150.0),
++        26.0,
++    ]);
++    let driver_clear = drivers
++        .selected
++        .map(|_| [x + cw - PAD - 70.0, driver_y + 68.0, 70.0, 26.0]);
++    let mobile_y = driver_y + DRIVER_H + ROW_GAP;
++    let mobile = [x, mobile_y, cw, ROW_H];
++    let total = 3.0 * (ROW_H + ROW_GAP) + DRIVER_H + ROW_GAP + ROW_H;
++
++    PageLayout {
++        x,
++        cw,
++        modes,
++        driver,
++        driver_pick,
++        driver_clear,
++        mobile,
++        total,
++    }
++}
++
++/// The controls of one laid-out frame, clipped to the list.
++fn hits_for(layout: &PageLayout, list: [f32; 4], drivers: &DriverState) -> Vec<Hit> {
++    let mut hits = Vec::new();
++    for (index, row) in MODE_ROWS.iter().enumerate() {
++        if let Some(rect) = layout.modes.get(index) {
++            push_hit(&mut hits, list, *rect, RendererAction::Pick(row.mode));
++        }
++    }
++    let driver_action = if drivers.drivers.is_empty() {
++        RendererAction::NotSupported(NO_DRIVER_REASON)
++    } else {
++        RendererAction::PickDriver
++    };
++    push_hit(&mut hits, list, layout.driver, driver_action);
++    if let Some(rect) = layout.driver_pick {
++        push_hit(&mut hits, list, rect, driver_action);
++    }
++    if let Some(rect) = layout.driver_clear {
++        push_hit(&mut hits, list, rect, RendererAction::ClearDriver);
++    }
++    push_hit(
++        &mut hits,
++        list,
++        layout.mobile,
++        RendererAction::NotSupported(MOBILE_GLUES_REASON),
++    );
++    hits
++}
++
++/// Clips a hit to the list, so a partly visible row cannot be tapped in a bar.
++fn push_hit(hits: &mut Vec<Hit>, list: [f32; 4], rect: [f32; 4], action: RendererAction) {
++    if let Some(rect) = intersect(rect, list) {
++        hits.push(Hit {
++            rect,
++            id: rect_id(rect),
++            action,
++        });
++    }
++}
++
++/// The intersection of two rectangles, or `None` when they do not overlap.
++fn intersect(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
++    let x0 = a[0].max(b[0]);
++    let y0 = a[1].max(b[1]);
++    let x1 = (a[0] + a[2]).min(b[0] + b[2]);
++    let y1 = (a[1] + a[3]).min(b[1] + b[3]);
++    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
++}
++
++/// A control's identity across frames, in quarter-dp.
++fn rect_id([x, y, w, h]: [f32; 4]) -> u64 {
++    let q = |v: f32| (v * 4.0).round() as i64 as u64;
++    q(x) ^ q(y).rotate_left(16) ^ q(w).rotate_left(32) ^ q(h).rotate_left(48)
++}
++
++/// Whether a point is inside a rectangle.
++fn rect_contains(rect: [f32; 4], point: (f32, f32)) -> bool {
++    point.0 >= rect[0]
++        && point.0 <= rect[0] + rect[2]
++        && point.1 >= rect[1]
++        && point.1 <= rect[1] + rect[3]
++}
++
++/// The topmost control under the pointer, with the title bar's back button first.
++fn control_at(hits: &[Hit], back: Hit, pointer: (f32, f32)) -> Option<Hit> {
++    if rect_contains(back.rect, pointer) {
++        return Some(back);
++    }
++    hits.iter()
++        .rev()
++        .copied()
++        .find(|hit| rect_contains(hit.rect, pointer))
++}
++
++/// Advances the press/scroll state and returns the action a release completed.
++#[allow(clippy::too_many_arguments)]
++fn update_press(
++    state: &mut PageState,
++    pressed: bool,
++    pointer: (f32, f32),
++    list: [f32; 4],
++    max_scroll: f32,
++    hits: &[Hit],
++    back: Hit,
++    now: Instant,
++) -> Option<RendererAction> {
++    let mut action = None;
++
++    if pressed {
++        if state.press.is_none() {
++            let hit = control_at(hits, back, pointer);
++            state.press = Some(Press {
++                id: hit.map(|hit| hit.id),
++                origin: pointer,
++                scroll_at: state.scroll,
++                scrolling: false,
++                at: now,
++            });
++        } else {
++            let mut scroll_to = None;
++            if let Some(press) = state.press.as_mut() {
++                let dx = pointer.0 - press.origin.0;
++                let dy = pointer.1 - press.origin.1;
++                let travel = dx.hypot(dy);
++                if !press.scrolling {
++                    if rect_contains(list, press.origin) && travel > 12.0 {
++                        press.scrolling = true;
++                        scroll_to = Some(press.scroll_at - dy);
++                    }
++                } else {
++                    scroll_to = Some(press.scroll_at - dy);
++                }
++            }
++            if let Some(scroll) = scroll_to {
++                state.scroll = scroll;
++            }
++        }
++    } else if let Some(press) = state.press.take() {
++        let travel = (pointer.0 - press.origin.0).hypot(pointer.1 - press.origin.1);
++        let fresh = now.saturating_duration_since(press.at) <= Duration::from_secs(2);
++        if !press.scrolling
++            && travel < 12.0
++            && fresh
++            && let Some(hit) = control_at(hits, back, pointer)
++            && Some(hit.id) == press.id
++        {
++            action = Some(hit.action);
++        }
++    }
++
++    state.scroll = state.scroll.clamp(0.0, max_scroll.max(0.0));
++    action
++}
++
++/// The title bar: back, page name and one line under it.
++fn draw_header(ui: &mut Ui, w: f32, th: ResolvedTheme) {
++    ui.fill(
++        0.0,
++        HEADER_H - 1.0,
++        w,
++        1.0,
++        color::with_alpha(th.border, 0.55),
++    );
++    let button = [10.0, 8.0, 40.0, 40.0];
++    ui.rounded(
++        button[0],
++        button[1],
++        button[2],
++        button[3],
++        20.0,
++        color::with_alpha(th.surface_bright, 0.9),
++    );
++    ui.border(
++        button[0],
++        button[1],
++        button[2],
++        button[3],
++        20.0,
++        color::with_alpha(th.border, 0.8),
++    );
++    ui.icon(
++        Icon::ArrowLeft,
++        button[0] + 10.0,
++        button[1] + 10.0,
++        20.0,
++        th.text_primary,
++    );
++
++    let text_w = (w - 62.0 - 16.0).max(40.0);
++    let title = ui.fit_text(Face::SemiBold, 18.5, "Renderer", text_w);
++    ui.text(
++        Face::SemiBold,
++        18.5,
++        62.0,
++        7.0,
++        rgba(246, 248, 255, 255),
++        &title,
++    );
++    let subtitle = ui.fit_text(
++        Face::Regular,
++        11.5,
++        "Vulkan, OpenGL ES and custom drivers. Next launch.",
++        text_w,
++    );
++    ui.text(
++        Face::Regular,
++        11.5,
++        62.0,
++        31.0,
++        rgba(196, 202, 220, 255),
++        &subtitle,
++    );
++}
++
++/// The diagnostics footer: adapter name and API, plus what the launcher cannot report.
++#[allow(clippy::too_many_arguments)]
++fn draw_footer(
++    ui: &mut Ui,
++    w: f32,
++    h: f32,
++    x: f32,
++    cw: f32,
++    footer_y: f32,
++    lines: &[String; 4],
++    th: ResolvedTheme,
++) {
++    let footer_h = (h - footer_y).max(1.0);
++    ui.fill(
++        0.0,
++        footer_y,
++        w,
++        footer_h,
++        color::with_alpha(th.surface, 0.98),
++    );
++    ui.fill(0.0, footer_y, w, 1.0, color::with_alpha(th.border, 0.7));
++
++    let title = ui.fit_text(Face::SemiBold, 12.5, "Renderer diagnostics", cw - PAD * 2.0);
++    ui.text(
++        Face::SemiBold,
++        12.5,
++        x + PAD,
++        footer_y + 9.0,
++        th.text_primary,
++        &title,
++    );
++
++    let mut y = footer_y + 30.0;
++    for line in lines {
++        let fitted = ui.fit_text(Face::Regular, 10.5, line.as_str(), cw - PAD * 2.0);
++        ui.text(Face::Regular, 10.5, x + PAD, y, th.text_muted, &fitted);
++        y += 15.0;
++    }
++}
++
++/// The scrolling middle: three renderer modes, the custom driver, then MobileGlues.
++fn draw_list(
++    ui: &mut Ui,
++    layout: &PageLayout,
++    drivers: &DriverState,
++    mode: RendererMode,
++    th: ResolvedTheme,
++) {
++    for (index, row) in MODE_ROWS.iter().enumerate() {
++        if let Some(rect) = layout.modes.get(index) {
++            draw_row(
++                ui,
++                *rect,
++                row.title,
++                row.description,
++                row.tag,
++                mode == row.mode,
++                false,
++                th,
++            );
++        }
++    }
++    draw_driver_row(ui, layout, drivers, mode, th);
++    draw_row(
++        ui,
++        layout.mobile,
++        "MobileGlues",
++        "GLES-on-Vulkan translation; this build cannot attach it.",
++        Tag::Unsupported,
++        false,
++        true,
++        th,
++    );
++}
++
++/// One renderer mode card.
++#[allow(clippy::too_many_arguments)]
++fn draw_row(
++    ui: &mut Ui,
++    rect: [f32; 4],
++    title: &str,
++    description: &str,
++    tag: Tag,
++    selected: bool,
++    muted: bool,
++    th: ResolvedTheme,
++) {
++    let [x, y, w, _h] = rect;
++    card(ui, rect, selected, muted, th);
++    let tag_w = tag_width(ui, tag);
++    let title_w = (w - PAD * 2.0 - tag_w - 10.0).max(60.0);
++    let fitted = ui.fit_text(Face::SemiBold, 13.5, title, title_w);
++    ui.text(
++        Face::SemiBold,
++        13.5,
++        x + PAD,
++        y + 11.0,
++        if selected {
++            th.accent_text
++        } else if muted {
++            th.text_muted
++        } else {
++            th.text_primary
++        },
++        &fitted,
++    );
++    draw_tag(ui, [x + w - PAD - tag_w, y + 10.0, tag_w, 24.0], tag, th);
++    let description = ui.fit_text(Face::Regular, 10.5, description, w - PAD * 2.0);
++    ui.text(
++        Face::Regular,
++        10.5,
++        x + PAD,
++        y + 38.0,
++        th.text_muted,
++        &description,
++    );
++}
++
++/// The custom-driver card: driver line, a pick button and a clear button.
++fn draw_driver_row(
++    ui: &mut Ui,
++    layout: &PageLayout,
++    drivers: &DriverState,
++    mode: RendererMode,
++    th: ResolvedTheme,
++) {
++    let rect = layout.driver;
++    let [x, y, w, _h] = rect;
++    let active = drivers.active(mode);
++    card(ui, rect, active, false, th);
++
++    let tag = if active {
++        Tag::Selected
++    } else if drivers.selected.is_some() || !drivers.drivers.is_empty() {
++        Tag::Installed
++    } else {
++        Tag::NotInstalled
++    };
++    let tag_w = tag_width(ui, tag);
++    let title_w = (w - PAD * 2.0 - tag_w - 10.0).max(80.0);
++    let title = ui.fit_text(
++        Face::SemiBold,
++        13.5,
++        "Custom Vulkan driver (Turnip)",
++        title_w,
++    );
++    ui.text(
++        Face::SemiBold,
++        13.5,
++        x + PAD,
++        y + 10.0,
++        if active {
++            th.accent_text
++        } else {
++            th.text_primary
++        },
++        &title,
++    );
++    draw_tag(ui, [x + w - PAD - tag_w, y + 9.0, tag_w, 24.0], tag, th);
++
++    let description = ui.fit_text(
++        Face::Regular,
++        10.5,
++        "A custom Vulkan driver (Turnip/PanVK) from GPU Drivers.",
++        w - PAD * 2.0,
++    );
++    ui.text(
++        Face::Regular,
++        10.5,
++        x + PAD,
++        y + 34.0,
++        th.text_muted,
++        &description,
++    );
++
++    let line = match drivers.selected_label() {
++        Some(label) => format!("Driver: {label}"),
++        None if drivers.drivers.is_empty() => "No custom driver installed.".to_owned(),
++        None => format!("{} installed; tap to use the first.", drivers.drivers.len()),
++    };
++    let line = ui.fit_text(Face::Regular, 10.5, &line, w - PAD * 2.0);
++    ui.text(Face::Regular, 10.5, x + PAD, y + 52.0, th.text_muted, &line);
++
++    if let Some(button) = layout.driver_pick {
++        let label = if drivers.selected.is_some() && drivers.drivers.len() > 1 {
++            "Next driver"
++        } else {
++            "Choose driver"
++        };
++        small_button(ui, button, label, true, th);
++    }
++    if let Some(button) = layout.driver_clear {
++        small_button(ui, button, "Clear", false, th);
++    }
++}
++
++/// The status tag, coloured by what it says.
++fn draw_tag(ui: &mut Ui, rect: [f32; 4], tag: Tag, th: ResolvedTheme) {
++    let (fill, ink) = match tag {
++        Tag::Recommended => (th.accent, th.on_accent),
++        Tag::Selected => (th.accent, th.on_accent),
++        Tag::Stable => (th.surface_dim, th.text_primary),
++        Tag::Experimental => (color::with_alpha(th.accent, 0.16), th.accent),
++        Tag::Installed => (color::with_alpha(th.success, 0.16), th.success),
++        Tag::NotInstalled => (th.surface_dim, th.text_muted),
++        Tag::Unsupported => (color::with_alpha(th.danger, 0.16), th.danger),
++    };
++    ui.rounded(rect[0], rect[1], rect[2], rect[3], 12.0, fill);
++    ui.centered_fit(Face::SemiBold, 10.5, rect, ink, tag.text());
++}
++
++/// The width a tag needs, within the pill bounds.
++fn tag_width(ui: &Ui, tag: Tag) -> f32 {
++    (ui.measure(Face::SemiBold, 10.5, tag.text()) + 20.0).clamp(64.0, 124.0)
++}
++
++/// A small outlined button under the driver row.
++fn small_button(ui: &mut Ui, rect: [f32; 4], label: &str, primary: bool, th: ResolvedTheme) {
++    ui.rounded(
++        rect[0],
++        rect[1],
++        rect[2],
++        rect[3],
++        13.0,
++        if primary {
++            th.accent_soft
++        } else {
++            th.surface_dim
++        },
++    );
++    ui.border(
++        rect[0],
++        rect[1],
++        rect[2],
++        rect[3],
++        13.0,
++        if primary { th.accent } else { th.border },
++    );
++    ui.centered_fit(
++        Face::SemiBold,
++        10.5,
++        rect,
++        if primary { th.accent } else { th.text_primary },
++        label,
++    );
++}
++
++/// A settings card, accent when selected, muted for an unsupported row.
++fn card(ui: &mut Ui, rect: [f32; 4], selected: bool, muted: bool, th: ResolvedTheme) {
++    ui.rounded(
++        rect[0],
++        rect[1],
++        rect[2],
++        rect[3],
++        CARD_RADIUS,
++        if selected {
++            th.accent_soft
++        } else if muted {
++            th.surface_dim
++        } else {
++            th.surface
++        },
++    );
++    ui.border(
++        rect[0],
++        rect[1],
++        rect[2],
++        rect[3],
++        CARD_RADIUS,
++        if selected { th.accent } else { th.border },
++    );
++}
++
++/// A thin scrollbar for the middle list.
++fn draw_scrollbar(
++    ui: &mut Ui,
++    layout: &PageLayout,
++    scroll: f32,
++    max_scroll: f32,
++    list_h: f32,
++    th: ResolvedTheme,
++) {
++    if max_scroll <= 0.5 {
++        return;
++    }
++    let track_x = layout.x + layout.cw - 3.0;
++    ui.rounded(
++        track_x,
++        LIST_TOP,
++        3.0,
++        list_h,
++        1.5,
++        color::with_alpha(th.border, 0.5),
++    );
++    let ratio = (list_h / (list_h + max_scroll)).clamp(0.1, 1.0);
++    let thumb_h = (list_h * ratio).clamp(20.0, list_h.max(20.0));
++    let progress = (scroll / max_scroll).clamp(0.0, 1.0);
++    ui.rounded(
++        track_x,
++        LIST_TOP + (list_h - thumb_h) * progress,
++        3.0,
++        thumb_h.min(list_h),
++        1.5,
++        th.border_strong,
++    );
++}
++
++impl Launcher {
++    /// Adapter name and API from the live launcher renderer, or `Not available`. The launcher's
++    /// `Renderer` exposes `wgpu::AdapterInfo` only: Depth32Float and the adapter's feature list
++    /// are not readable here, so both say `Not available` rather than inventing a value.
++    fn renderer_diagnostics(&self) -> [String; 4] {
++        let (adapter, api) = if let Some(renderer) = &self.renderer {
++            (
++                renderer.info.name.clone(),
++                api_label(&format!("{:?}", renderer.info.backend)).to_owned(),
++            )
++        } else if let Some(adapter) = gfx::adapter() {
++            let api = api_label(&adapter.backend).to_owned();
++            (adapter.name, api)
++        } else {
++            ("Not available".to_owned(), "Not available".to_owned())
++        };
++        let adapter = if adapter.trim().is_empty() {
++            "Not available".to_owned()
++        } else {
++            adapter
++        };
++        [
++            format!("Adapter: {adapter}"),
++            format!("API: {api}"),
++            "Depth32Float: Not available".to_owned(),
++            "Features (first 8): Not available".to_owned(),
++        ]
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_three_modes_are_named_for_people() {
++        assert_eq!(mode_name(RendererMode::Vulkan), "Vulkan");
++        assert_eq!(
++            mode_name(RendererMode::VulkanCompatibility),
++            "Vulkan compatibility"
++        );
++        assert_eq!(mode_name(RendererMode::OpenGl), "OpenGL ES");
++    }
++
++    #[test]
++    fn the_driver_cycle_wraps_and_handles_an_empty_list() {
++        assert_eq!(next_driver_index(0, None), None);
++        assert_eq!(next_driver_index(0, Some(0)), None);
++        assert_eq!(next_driver_index(1, None), Some(0));
++        assert_eq!(next_driver_index(1, Some(0)), Some(0));
++        assert_eq!(next_driver_index(3, None), Some(0));
++        assert_eq!(next_driver_index(3, Some(2)), Some(0));
++        assert_eq!(next_driver_index(3, Some(1)), Some(2));
++    }
++
++    #[test]
++    fn the_backends_read_as_apis() {
++        assert_eq!(api_label("Vulkan"), "Vulkan");
++        assert_eq!(api_label("Gl"), "OpenGL ES");
++        assert_eq!(api_label("Dx12"), "Direct3D 12");
++        assert_eq!(api_label("Metal"), "Metal");
++        assert_eq!(api_label("something-else"), "Other");
 +    }
 +}
 diff --git a/crates/horizon-client/src/i18n_zh.rs b/crates/horizon-client/src/i18n_zh.rs
