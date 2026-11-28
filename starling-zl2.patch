@@ -76,7 +76,7 @@ index 44fd079..e7e9301 100644
                  || self.config.usage.contains(wgpu::TextureUsages::COPY_DST));
          if !fg {
 diff --git a/crates/horizon-client-render/src/gfx/frame_gen.rs b/crates/horizon-client-render/src/gfx/frame_gen.rs
-index e205068..43ea978 100644
+index e205068..e7efd7e 100644
 --- a/crates/horizon-client-render/src/gfx/frame_gen.rs
 +++ b/crates/horizon-client-render/src/gfx/frame_gen.rs
 @@ -6,6 +6,11 @@
@@ -91,7 +91,7 @@ index e205068..43ea978 100644
  
  mod interpolation;
  mod motion;
-@@ -25,6 +30,45 @@ use std::{
+@@ -25,6 +30,48 @@ use std::{
  /// Frames to draw into: a pair being drawn, a pair waiting and a pair being shown.
  const FRAMES: usize = 6;
  
@@ -100,8 +100,11 @@ index e205068..43ea978 100644
 +/// `RESUME_HOLD` of them: the gap between the two keeps a machine on the edge from
 +/// switching every other frame. An uncapped frame rate uses them as they are; a cap
 +/// follows them down instead (`cutoffs`).
-+const MIN_FPS: f32 = 45.0;
-+const RESUME_FPS: f32 = 55.0;
++// 30/38 rather than 45/55: a phone that holds 35 frames a second is exactly the machine the
++// made frames are for, and holding them back there left the setting with no visible effect on
++// the mid-range devices most players have. Ghosting is the player's call, and the page says so.
++const MIN_FPS: f32 = 30.0;
++const RESUME_FPS: f32 = 38.0;
 +const RESUME_HOLD: Duration = Duration::from_secs(2);
 +/// The lowest floor a frame rate cap may lower `MIN_FPS` to: under 24 real frames a
 +/// second a made frame is a smear however it is placed.
@@ -137,7 +140,7 @@ index e205068..43ea978 100644
  /// `HORIZON_FRAMEGEN_DEBUG=generated`: show only made frames (AMD's debug view), so a
  /// screenshot or an offscreen frame is the made one; `motion`: the same, each made frame
  /// showing what moved on its own in blue (its motion vectors in red and green).
-@@ -55,6 +99,23 @@ pub struct FrameGen {
+@@ -55,6 +102,23 @@ pub struct FrameGen {
      interval: Duration,
      /// The last frame's unjittered `view_proj` and camera.
      previous: Option<(DMat4, DVec3)>,
@@ -161,7 +164,7 @@ index e205068..43ea978 100644
      /// The last frame's hand vertices and the bob and view they were drawn with.
      hand: Vec<crate::mesher::Vertex>,
      hand_view: Mat4,
-@@ -110,6 +171,15 @@ impl FrameGen {
+@@ -110,6 +174,15 @@ impl FrameGen {
              last: None,
              interval: Duration::from_millis(16),
              previous: None,
@@ -177,7 +180,7 @@ index e205068..43ea978 100644
              hand: Vec::new(),
              hand_view: Mat4::IDENTITY,
              offscreen_generated: None,
-@@ -129,6 +199,7 @@ impl FrameGen {
+@@ -129,6 +202,7 @@ impl FrameGen {
          (self.real, self.made) = (0, 0);
          self.last = None;
          self.previous = None;
@@ -185,7 +188,7 @@ index e205068..43ea978 100644
          self.hand.clear();
          if let Some(motion) = &mut self.motion {
              motion.reset();
-@@ -189,11 +260,104 @@ impl FrameGen {
+@@ -189,11 +263,104 @@ impl FrameGen {
              .track(entities, spans, camera);
      }
  
@@ -290,7 +293,7 @@ index e205068..43ea978 100644
          previous.map(|(p, pc)| super::world_post::reprojection(p, pc, current, camera).as_mat4())
      }
  
-@@ -299,7 +463,9 @@ impl FrameGen {
+@@ -299,7 +466,9 @@ impl FrameGen {
      ) -> bool {
          let gpu = self.gpu.as_mut().expect("world() ran this frame");
          post.finish_with(encoder, screen, &gpu.world_group, None);
@@ -301,7 +304,7 @@ index e205068..43ea978 100644
          let reproject = camera.reproject.unwrap_or(Mat4::IDENTITY);
          let object_motion = self
              .motion
-@@ -393,6 +559,67 @@ impl FrameGen {
+@@ -393,6 +562,67 @@ impl FrameGen {
      }
  }
  
@@ -369,7 +372,7 @@ index e205068..43ea978 100644
  /// A frame to draw into, like the swapchain's.
  fn frame(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgpu::Texture {
      device.create_texture(&wgpu::TextureDescriptor {
-@@ -541,6 +768,116 @@ mod tests {
+@@ -541,6 +771,116 @@ mod tests {
          }
      }
  
@@ -581,6 +584,37 @@ index 205c5d4..e02dac9 100644
 +        assert_eq!(motion.tracked[&7][0].pos, [1.0, 0.0, -5.0]);
 +    }
  }
+diff --git a/crates/horizon-client-render/src/graphics.rs b/crates/horizon-client-render/src/graphics.rs
+index 481f873..310002a 100644
+--- a/crates/horizon-client-render/src/graphics.rs
++++ b/crates/horizon-client-render/src/graphics.rs
+@@ -1152,7 +1152,13 @@ fn bool_text(v: bool) -> &'static str {
+     if v { "true" } else { "false" }
+ }
+ impl Graphics {
+-    pub fn load(dir: &Path) -> Self {
++    /// The file's values, without the start markers' side effects: for the launcher's pages and
++    /// any other reader that only wants to show or change a setting. [`Self::load`] is for the
++    /// game's own start, which must notice a driver that died before its first frame — it removes
++    /// `RENDERER_MARKER`/`HDR_MARKER` and may drop the pipeline cache and leave Vulkan. A launcher
++    /// page calling it would look like a crash: the game's marker would be gone, so the next start
++    /// would fall back to OpenGL ES and a shader pack's pipelines would be rebuilt from nothing.
++    pub fn read(dir: &Path) -> Self {
+         let mut g: Self = fs::read_to_string(dir.join(FILE))
+             .map(|t| Self::parse(&t))
+             .unwrap_or_default();
+@@ -1164,6 +1170,11 @@ impl Graphics {
+                 Vec::new()
+             }
+         };
++        g
++    }
++
++    pub fn load(dir: &Path) -> Self {
++        let mut g = Self::read(dir);
+         let marker = dir.join(HDR_MARKER);
+         if let Ok(text) = fs::read_to_string(&marker)
+             && fs::remove_file(&marker).is_ok()
 diff --git a/crates/horizon-client-render/src/hud.rs b/crates/horizon-client-render/src/hud.rs
 index e67abc4..2a1de9e 100644
 --- a/crates/horizon-client-render/src/hud.rs
@@ -679,10 +713,10 @@ index 2b3a74b..8f33968 100644
              // Where it is offered (`Renderer::gpu_culling_offer`); unchanged, it does nothing.
              // Auto has it on while its measurements say so (`GpuCullingAuto`), and starts over
 diff --git a/crates/horizon-client/src/game/starling/mobile_controls/mod.rs b/crates/horizon-client/src/game/starling/mobile_controls/mod.rs
-index d57a5bb..af14baf 100644
+index d57a5bb..293fd6a 100644
 --- a/crates/horizon-client/src/game/starling/mobile_controls/mod.rs
 +++ b/crates/horizon-client/src/game/starling/mobile_controls/mod.rs
-@@ -244,6 +244,16 @@ impl Game<'_> {
+@@ -244,6 +244,20 @@ impl Game<'_> {
              .frame_at
              .replace(now)
              .map_or(0., |at| now.duration_since(at).as_secs_f32().min(0.2));
@@ -694,12 +728,16 @@ index d57a5bb..af14baf 100644
 +                self.renderer
 +                    .as_ref()
 +                    .and_then(|r| r.frame_generation_share()),
++                self.renderer
++                    .as_ref()
++                    .and_then(|r| r.frame_generation_held_off())
++                    .map(|_| true),
 +            );
 +        }
          let in_menu = self.pad_in_menu();
          // The F3+F4 switcher opens while F3 is held and picks the mode when F3 is let go: going
          // into it lets go of nothing, else the cancelled F3 closed it the next frame (#461).
-@@ -443,6 +453,21 @@ impl Game<'_> {
+@@ -443,6 +457,21 @@ impl Game<'_> {
          }
          let mut b = HudBatch::new([w, h], self.settings.gui_scale_inputs());
          let p = [t.location.x as f32 / b.scale, t.location.y as f32 / b.scale];
@@ -722,7 +760,7 @@ index d57a5bb..af14baf 100644
              t.location.x as f32 / w.max(1) as f32,
              t.location.y as f32 / h.max(1) as f32,
 diff --git a/crates/horizon-client/src/ha_launcher/catalog.rs b/crates/horizon-client/src/ha_launcher/catalog.rs
-index ab5aa5f..b3f6b5b 100644
+index ab5aa5f..080fbcf 100644
 --- a/crates/horizon-client/src/ha_launcher/catalog.rs
 +++ b/crates/horizon-client/src/ha_launcher/catalog.rs
 @@ -135,6 +135,28 @@ pub struct Config {
@@ -754,6 +792,15 @@ index ab5aa5f..b3f6b5b 100644
  }
  
  #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+@@ -218,7 +240,7 @@ impl Config {
+     pub fn game_render_scale(&self, home: &Path) -> crate::ha_launcher::display::RenderScale {
+         use crate::ha_launcher::client::graphics::Graphics;
+         crate::ha_launcher::display::RenderScale::new(
+-            Graphics::load(&self.game_home(home)).resolution_scale,
++            Graphics::read(&self.game_home(home)).resolution_scale,
+         )
+     }
+ 
 @@ -404,10 +426,61 @@ impl Config {
              }
          }
@@ -767,7 +814,7 @@ index ab5aa5f..b3f6b5b 100644
 +        let mut resolution_scale = settings.horizon.resolution_scale;
 +        {
 +            use crate::ha_launcher::client::graphics::{FrameGeneration, Graphics};
-+            let mut graphics = Graphics::load(&game);
++            let mut graphics = Graphics::read(&game);
 +            let mut changed = false;
 +            let wanted = if self.frame_generation {
 +                FrameGeneration::Fsr31
@@ -902,10 +949,23 @@ index 8b4f811..c8a1a60 100644
      }
      fn exiting(&mut self, _events: &ActiveEventLoop) {}
 diff --git a/crates/horizon-client/src/ha_launcher/launcher_pages.rs b/crates/horizon-client/src/ha_launcher/launcher_pages.rs
-index 40ab831..6abd1eb 100644
+index 40ab831..5031eae 100644
 --- a/crates/horizon-client/src/ha_launcher/launcher_pages.rs
 +++ b/crates/horizon-client/src/ha_launcher/launcher_pages.rs
-@@ -242,6 +242,8 @@ pub(super) enum Action {
+@@ -14,6 +14,12 @@ use winit::{
+     keyboard::{KeyCode, PhysicalKey},
+ };
+ 
++thread_local! {
++    /// Set when a page panicked once: the ZL2 shell (the newest drawing code) gives way to the
++    /// classic one for the rest of the process, so a single bug cannot make the launcher unusable.
++    static ZL2_BROKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
+ thread_local! {
+     static ACTIVE_SLIDER_DRAG: std::cell::Cell<Option<(Action, f32, f32)>> = const { std::cell::Cell::new(None) };
+     static SLIDER_TRACK_TARGETS: std::cell::RefCell<Vec<([f32; 4], Action, f32, f32)>> = const { std::cell::RefCell::new(Vec::new()) };
+@@ -242,6 +248,8 @@ pub(super) enum Action {
      PauseCatalogDownload,
      CancelCatalogDownload,
      Search,
@@ -914,7 +974,7 @@ index 40ab831..6abd1eb 100644
      ShaderSource(crate::ha_launcher::shader_catalog::Origin),
      ModSource(crate::ha_launcher::shader_catalog::Origin),
      Field(&'static str),
-@@ -390,6 +392,17 @@ pub(super) enum Action {
+@@ -390,6 +398,17 @@ pub(super) enum Action {
      SelectGradStartSwatch(u32),
      SelectGradEndSwatch(u32),
      ResetTheme,
@@ -932,7 +992,7 @@ index 40ab831..6abd1eb 100644
      // Intro & Installed / File Manager actions
      SkipIntro,
      SetInstalledSubTab(crate::ha_launcher::catalog::InstalledSubTab),
-@@ -445,6 +458,10 @@ pub(super) fn button_rounded(
+@@ -445,6 +464,10 @@ pub(super) fn button_rounded(
      accent: bool,
      radius: f32,
  ) {
@@ -943,7 +1003,7 @@ index 40ab831..6abd1eb 100644
      let [x, y, w, h] = rect;
      ui.rounded(
          x,
-@@ -510,6 +527,89 @@ pub(super) fn button_rounded(
+@@ -510,6 +533,89 @@ pub(super) fn button_rounded(
      }
  }
  
@@ -1033,7 +1093,7 @@ index 40ab831..6abd1eb 100644
  fn toggle(
      ui: &mut Ui,
      targets: &mut Vec<([f32; 4], Action)>,
-@@ -517,6 +617,10 @@ fn toggle(
+@@ -517,6 +623,10 @@ fn toggle(
      on: bool,
      action: Action,
  ) {
@@ -1044,7 +1104,7 @@ index 40ab831..6abd1eb 100644
      let [x, y, w, h] = rect;
      ui.text(
          Face::Medium,
-@@ -549,6 +653,189 @@ fn toggle(
+@@ -549,6 +659,189 @@ fn toggle(
      }
  }
  
@@ -1234,7 +1294,7 @@ index 40ab831..6abd1eb 100644
  #[allow(clippy::too_many_arguments)]
  fn draw_setting_card(
      ui: &mut Ui,
-@@ -561,19 +848,58 @@ fn draw_setting_card(
+@@ -561,19 +854,58 @@ fn draw_setting_card(
      title: &str,
      subtitle: &str,
      right_control: SettingControl<'_>,
@@ -1298,7 +1358,7 @@ index 40ab831..6abd1eb 100644
              my3_accent(),
              &fitted_title,
          );
-@@ -582,7 +908,7 @@ fn draw_setting_card(
+@@ -582,7 +914,7 @@ fn draw_setting_card(
              Face::Regular,
              11.5,
              x + 56.0,
@@ -1307,7 +1367,7 @@ index 40ab831..6abd1eb 100644
              my3_muted(),
              &fitted_sub,
          );
-@@ -607,59 +933,73 @@ fn draw_setting_card(
+@@ -607,59 +939,73 @@ fn draw_setting_card(
              | SettingControl::Button(_, _, true)
              | SettingControl::TextField { active: true, .. }
      );
@@ -1411,7 +1471,7 @@ index 40ab831..6abd1eb 100644
              list_targets.push((rect, action));
              button(ui, targets, rect, label, action, accent);
          }
-@@ -673,7 +1013,7 @@ fn draw_setting_card(
+@@ -673,7 +1019,7 @@ fn draw_setting_card(
              let bw = 186.0f32.min(w * 0.46);
              let fh = if label.is_empty() { 36.0 } else { 42.0 };
              let rect = ui.text_field(
@@ -1420,7 +1480,7 @@ index 40ab831..6abd1eb 100644
                  y + (h - fh) * 0.5,
                  bw,
                  fh,
-@@ -688,7 +1028,7 @@ fn draw_setting_card(
+@@ -688,7 +1034,7 @@ fn draw_setting_card(
              }
          }
          SettingControl::Stepper(value_label, minus_action, plus_action) => {
@@ -1429,7 +1489,7 @@ index 40ab831..6abd1eb 100644
              let plus_rect = [right_x - 36.0, y + (h - 36.0) * 0.5, 36.0, 36.0];
              let val_w = 88.0;
              let val_x = plus_rect[0] - val_w - 6.0;
-@@ -724,7 +1064,7 @@ fn draw_setting_card(
+@@ -724,7 +1070,7 @@ fn draw_setting_card(
              minus_action,
              plus_action,
          } => {
@@ -1438,7 +1498,7 @@ index 40ab831..6abd1eb 100644
              let plus_rect = [right_x - 34.0, y + (h - 34.0) * 0.5, 34.0, 34.0];
              let track_w = 112.0f32.min((w * 0.26).max(76.0));
              let track_x = plus_rect[0] - track_w - 6.0;
-@@ -818,7 +1158,12 @@ fn icon_action_button(
+@@ -818,7 +1164,12 @@ fn icon_action_button(
      action: Action,
  ) {
      let [x, y, w, h] = rect;
@@ -1452,12 +1512,33 @@ index 40ab831..6abd1eb 100644
      let icon_size = 18.0;
      ui.icon(
          icon,
-@@ -1144,168 +1489,187 @@ impl Launcher {
+@@ -1093,7 +1444,19 @@ impl Launcher {
+             self.renderer = Some(r);
+             return Ok(());
+         };
+-        let result = self.draw_pages_with(&mut r, &gui);
++        // A bug in a page must not take the launcher down: the panic is caught, the ZL2 shell is
++        // dropped for this process (it is the newest code, so the likeliest culprit) and the next
++        // frame draws the classic shell.
++        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++            self.draw_pages_with(&mut r, &gui)
++        })) {
++            Ok(result) => result,
++            Err(_) => {
++                ZL2_BROKEN.with(|broken| broken.set(true));
++                log::error!("a launcher page panicked; the classic shell is used from now on");
++                Ok(())
++            }
++        };
+         self.renderer = Some(r);
+         self.gui = Some(gui);
+         result
+@@ -1144,168 +1507,187 @@ impl Launcher {
              None
          };
          let (w, h) = (ui.w, ui.h);
 +        let skin = self.catalog.config.skin;
-+        let zl2 = skin.is_zl2();
++        let zl2 = skin.is_zl2() && !ZL2_BROKEN.with(|broken| broken.get());
 +        crate::ha_launcher::ui_skin::set_current(skin);
          let active_th = crate::ha_launcher::client::ui_theme::active_theme();
          ui.draw_theme_background(0.0, 0.0, w, h, &active_th);
@@ -1641,8 +1722,7 @@ index 40ab831..6abd1eb 100644
 +                eq_btn_rect[1] + 9.0,
 +                18.0,
 +                my3_accent(),
-             );
--            let label = ui.fit_text(Face::Medium, 13.5, page.name(), nw - 42.0);
++            );
 +            self.targets.push((eq_btn_rect, Action::OpenControlEditor));
 +
 +            let brand_w = (eq_btn_rect[0] - 66.0).max(70.0);
@@ -1655,7 +1735,8 @@ index 40ab831..6abd1eb 100644
 +                30.0,
 +                my3_muted(),
 +                &fitted_version,
-+            );
+             );
+-            let label = ui.fit_text(Face::Medium, 13.5, page.name(), nw - 42.0);
 +
 +            // Top-right Account Selector Pill with circular avatar head, username, and chevron.
 +            ui.rounded(pill_x, pill_y, pill_w, pill_h, pill_h * 0.5, my3_surface());
@@ -1782,7 +1863,7 @@ index 40ab831..6abd1eb 100644
  
          // When any catalog item (Mod, Pack, Shader) is downloading/installing, take the entire
          // middle screen to show the MY3 downloading view with Speed, ETA, and Steps.
-@@ -1432,6 +1796,8 @@ impl Launcher {
+@@ -1432,6 +1814,8 @@ impl Launcher {
                      Action::PauseInstall,
                      Action::CancelInstall,
                  );
@@ -1791,7 +1872,7 @@ index 40ab831..6abd1eb 100644
              } else {
                  let card_y = 66.0 + slide_y;
                  let card_h = (h - 178.0).clamp(220.0, 280.0);
-@@ -1530,20 +1896,43 @@ impl Launcher {
+@@ -1530,20 +1914,43 @@ impl Launcher {
              self.catalog.scroll = self.catalog.scroll.min(self.wardrobe.view[2]);
          } else if page.is_catalog() {
              let header_y = 62.0 + slide_y;
@@ -1849,7 +1930,7 @@ index 40ab831..6abd1eb 100644
              if matches!(page, Page::Shaders | Page::Mods) {
                  use crate::ha_launcher::shader_catalog::Origin;
                  let seg_w = 100.0;
-@@ -1572,44 +1961,173 @@ impl Launcher {
+@@ -1572,44 +1979,173 @@ impl Launcher {
  
              // Search bar + Search button + Open folder / Import file pills
              let search_y = 98.0 + slide_y;
@@ -2049,7 +2130,7 @@ index 40ab831..6abd1eb 100644
              button(
                  &mut ui,
                  &mut self.targets,
-@@ -1658,7 +2176,7 @@ impl Launcher {
+@@ -1658,7 +2194,7 @@ impl Launcher {
              } else {
                  Vec::new()
              };
@@ -2058,7 +2139,7 @@ index 40ab831..6abd1eb 100644
                  .catalog
                  .results
                  .iter()
-@@ -1671,9 +2189,44 @@ impl Launcher {
+@@ -1671,9 +2207,44 @@ impl Launcher {
                              .any(|(id, _, _)| *id == p.id))
                  })
                  .collect();
@@ -2105,7 +2186,7 @@ index 40ab831..6abd1eb 100644
              let bottom = h - 46.0;
              self.catalog.scroll = self
                  .catalog
-@@ -1693,141 +2246,291 @@ impl Launcher {
+@@ -1693,141 +2264,291 @@ impl Launcher {
                  (bottom - top).max(1.0),
              ]));
  
@@ -2451,7 +2532,7 @@ index 40ab831..6abd1eb 100644
                  let rich_summary = if crate::ha_launcher::catalog::native_unsupported(p) {
                      "Native .hnmod temporarily unsupported on Android; built-in mods are available."
                  } else {
-@@ -1836,20 +2539,20 @@ impl Launcher {
+@@ -1836,20 +2557,20 @@ impl Launcher {
                          .get(&p.id)
                          .map_or(p.summary.as_str(), String::as_str)
                  };
@@ -2479,7 +2560,7 @@ index 40ab831..6abd1eb 100644
                      my3_muted(),
                      &summary,
                  );
-@@ -1865,20 +2568,51 @@ impl Launcher {
+@@ -1865,20 +2586,51 @@ impl Launcher {
                          p.source.label()
                      )
                  };
@@ -2537,7 +2618,7 @@ index 40ab831..6abd1eb 100644
                      ui.rounded(
                          btn_rect[0],
                          btn_rect[1],
-@@ -1916,25 +2650,32 @@ impl Launcher {
+@@ -1916,25 +2668,32 @@ impl Launcher {
                      );
                  }
              }
@@ -2589,7 +2670,7 @@ index 40ab831..6abd1eb 100644
          } else if page == Page::Installed {
              self.draw_installed(&mut ui, content_x, content_w, h, compact, slide_y);
          } else {
-@@ -1983,13 +2724,23 @@ impl Launcher {
+@@ -1983,13 +2742,23 @@ impl Launcher {
          if self.login.visible {
              self.list_targets.clear();
              self.list_view = None;
@@ -2620,7 +2701,7 @@ index 40ab831..6abd1eb 100644
          }
          if let Some(chooser) = &mut self.chooser {
              chooser.draw(&mut ui, &mut self.targets, self.anim.modal_anim);
-@@ -2177,6 +2928,41 @@ impl Launcher {
+@@ -2177,6 +2946,41 @@ impl Launcher {
                  crate::ha_launcher::client::hud::rgba(255, 255, 255, 36),
              );
          }
@@ -2662,7 +2743,7 @@ index 40ab831..6abd1eb 100644
          crate::ha_launcher::documents::draw_ui(&mut ui);
          if !self.anim.intro_done {
              if self.anim.intro_elapsed >= 1.55 {
-@@ -2212,6 +2998,7 @@ impl Launcher {
+@@ -2212,6 +3016,7 @@ impl Launcher {
          slide_y: f32,
      ) {
          use crate::ha_launcher::catalog::{InstalledFilter, InstalledSubTab};
@@ -2670,7 +2751,7 @@ index 40ab831..6abd1eb 100644
          use crate::ha_launcher::client::content_files::Kind;
  
          let header_y = 60.0 + slide_y;
-@@ -2417,7 +3204,8 @@ impl Launcher {
+@@ -2417,7 +3222,8 @@ impl Launcher {
                  return;
              }
  
@@ -2680,7 +2761,7 @@ index 40ab831..6abd1eb 100644
              let total_h = filtered.len() as f32 * row_h;
              let max_scroll = (total_h - (bottom - top)).max(0.0);
              self.catalog.scroll = self.catalog.scroll.clamp(0.0, max_scroll);
-@@ -2432,6 +3220,8 @@ impl Launcher {
+@@ -2432,6 +3238,8 @@ impl Launcher {
              for (row_idx, (orig_idx, item)) in filtered.into_iter().enumerate() {
                  let y = top + row_idx as f32 * row_h - self.catalog.scroll;
                  let card_h = 62.0;
@@ -2689,7 +2770,7 @@ index 40ab831..6abd1eb 100644
                  let toggle_r = [content_x + content_w - 196.0, y + 12.0, 56.0, 38.0];
                  let export_r = [content_x + content_w - 132.0, y + 14.0, 58.0, 34.0];
                  let delete_r = [content_x + content_w - 68.0, y + 14.0, 58.0, 34.0];
-@@ -2445,13 +3235,13 @@ impl Launcher {
+@@ -2445,13 +3253,13 @@ impl Launcher {
                  if y + card_h < top || y > bottom {
                      continue;
                  }
@@ -2705,7 +2786,7 @@ index 40ab831..6abd1eb 100644
                      if item.enabled {
                          my3_accent()
                      } else {
-@@ -2459,18 +3249,19 @@ impl Launcher {
+@@ -2459,18 +3267,19 @@ impl Launcher {
                      },
                  );
  
@@ -2731,7 +2812,7 @@ index 40ab831..6abd1eb 100644
                      if item.enabled {
                          my3_accent_soft()
                      } else {
-@@ -2479,31 +3270,33 @@ impl Launcher {
+@@ -2479,31 +3288,33 @@ impl Launcher {
                  );
                  ui.icon(
                      kind_icon,
@@ -2780,7 +2861,7 @@ index 40ab831..6abd1eb 100644
                  let max_title_w = (content_w - 280.0 - status_w).max(60.0);
                  let fitted_title = ui.fit_text(Face::SemiBold, 14.5, &item.title, max_title_w);
                  let title_w = ui.text(
-@@ -2549,10 +3342,21 @@ impl Launcher {
+@@ -2549,10 +3360,21 @@ impl Launcher {
                      &item.subtitle,
                  );
  
@@ -2806,7 +2887,7 @@ index 40ab831..6abd1eb 100644
                  }
                  button(
                      ui,
-@@ -3751,33 +4555,616 @@ impl Launcher {
+@@ -3751,33 +4573,616 @@ impl Launcher {
              &fit_err,
          );
  
@@ -3449,7 +3530,7 @@ index 40ab831..6abd1eb 100644
      }
  
      /// Revamped Settings tab matching `45062.jpg` with 2-column MY3 category cards
-@@ -3794,10 +5181,11 @@ impl Launcher {
+@@ -3794,10 +5199,11 @@ impl Launcher {
          ime_top_dp: Option<f32>,
      ) {
          let cat = self.catalog.settings_category;
@@ -3462,7 +3543,7 @@ index 40ab831..6abd1eb 100644
                  content_x,
                  62.0 + slide_y,
                  my3_text(),
-@@ -3846,7 +5234,9 @@ impl Launcher {
+@@ -3846,7 +5252,9 @@ impl Launcher {
              let grid_top = 98.0 + slide_y;
              let gap_x = 14.0;
              let gap_y = 12.0;
@@ -3473,7 +3554,7 @@ index 40ab831..6abd1eb 100644
              let card_w = if cols == 2 {
                  (content_w - gap_x) * 0.5
              } else {
-@@ -3861,35 +5251,60 @@ impl Launcher {
+@@ -3861,35 +5269,60 @@ impl Launcher {
                  let cy = grid_top + row as f32 * (card_h + gap_y);
                  let rect = [cx, cy, card_w, card_h];
  
@@ -3552,7 +3633,7 @@ index 40ab831..6abd1eb 100644
                      text_x,
                      text_block_y,
                      my3_text(),
-@@ -3897,9 +5312,9 @@ impl Launcher {
+@@ -3897,9 +5330,9 @@ impl Launcher {
                  );
                  ui.text(
                      Face::Regular,
@@ -3564,7 +3645,7 @@ index 40ab831..6abd1eb 100644
                      my3_muted(),
                      &fitted_sub,
                  );
-@@ -3911,46 +5326,107 @@ impl Launcher {
+@@ -3911,46 +5344,107 @@ impl Launcher {
          }
  
          // Sub-category Header Bar with hierarchical Back button
@@ -3703,7 +3784,7 @@ index 40ab831..6abd1eb 100644
  
          match cat {
              SettingsCategory::Video => {
-@@ -3983,8 +5459,20 @@ impl Launcher {
+@@ -3983,8 +5477,20 @@ impl Launcher {
                      _ => "Fancy ›",
                  };
                  let game_anim_off = c.disable_game_animations || touch_cfg.disable_game_animations;
@@ -3724,7 +3805,7 @@ index 40ab831..6abd1eb 100644
                      (
                          "DISPLAY, RESOLUTION & RENDERER PIPELINE",
                          "Hardware GPU backend, 3D resolution scale, refresh rate & display geometry",
-@@ -3995,6 +5483,11 @@ impl Launcher {
+@@ -3995,6 +5501,11 @@ impl Launcher {
                          "Hardware GPU driver pipeline used when launching Minecraft",
                          SettingControl::Button(&renderer_str, Action::Renderer, true),
                      ),
@@ -3736,7 +3817,7 @@ index 40ab831..6abd1eb 100644
                      (
                          "Client resolution scale",
                          "3D framebuffer resolution percentage (also adjustable live in-game via Floating Menu)",
-@@ -4030,6 +5523,11 @@ impl Launcher {
+@@ -4030,6 +5541,11 @@ impl Launcher {
                          "Chunk visibility, simulation radius, FOV, framerate & animation controls",
                          SettingControl::SectionHeader("Minecraft Video", Icon::Shaders),
                      ),
@@ -3748,7 +3829,7 @@ index 40ab831..6abd1eb 100644
                      (
                          "Render Distance",
                          "Visible chunk radius (6–8 chunks recommended on Mali-G52 with shaders)",
-@@ -4060,6 +5558,11 @@ impl Launcher {
+@@ -4060,6 +5576,11 @@ impl Launcher {
                              plus_action: Action::FovDelta(5.0),
                          },
                      ),
@@ -3760,7 +3841,7 @@ index 40ab831..6abd1eb 100644
                      (
                          "Graphics Quality Preset",
                          "Cycle between Fast, Fancy and Fabulous rendering modes",
-@@ -4100,6 +5603,7 @@ impl Launcher {
+@@ -4100,6 +5621,7 @@ impl Launcher {
                      content_w + 4.0,
                      (list_bottom - list_top).max(1.0),
                  ]));
@@ -3768,7 +3849,7 @@ index 40ab831..6abd1eb 100644
                  for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
                      let y = list_top + i as f32 * step_y - self.catalog.scroll;
                      if y + card_h < list_top || y > list_bottom {
-@@ -4116,6 +5620,7 @@ impl Launcher {
+@@ -4116,6 +5638,7 @@ impl Launcher {
                          title,
                          sub,
                          ctrl,
@@ -3776,7 +3857,7 @@ index 40ab831..6abd1eb 100644
                      );
                  }
                  ui.set_clip(None);
-@@ -4158,6 +5663,7 @@ impl Launcher {
+@@ -4158,6 +5681,7 @@ impl Launcher {
                      c.server.clone()
                  };
                  let game_anim_off = c.disable_game_animations || touch_cfg.disable_game_animations;
@@ -3784,7 +3865,7 @@ index 40ab831..6abd1eb 100644
  
                  let rows: [(&str, &str, SettingControl<'_>); 13] = [
                      (
-@@ -4246,6 +5752,7 @@ impl Launcher {
+@@ -4246,6 +5770,7 @@ impl Launcher {
                      content_w + 4.0,
                      (list_bottom - list_top).max(1.0),
                  ]));
@@ -3792,7 +3873,7 @@ index 40ab831..6abd1eb 100644
                  for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
                      let y = list_top + i as f32 * step_y - self.catalog.scroll;
                      if y + card_h < list_top || y > list_bottom {
-@@ -4262,11 +5769,24 @@ impl Launcher {
+@@ -4262,11 +5787,24 @@ impl Launcher {
                          title,
                          sub,
                          ctrl,
@@ -3817,7 +3898,7 @@ index 40ab831..6abd1eb 100644
                  use crate::ha_launcher::client::ui_theme::{
                      BackgroundMode, GradientDirection, THEME_ACCENT_SWATCHES,
                      THEME_BG_SWATCHES_DARK, THEME_BG_SWATCHES_LIGHT, ThemeAppearance, ThemePreset,
-@@ -4275,18 +5795,18 @@ impl Launcher {
+@@ -4275,18 +5813,18 @@ impl Launcher {
                  let theme_cfg = self.catalog.config.theme.clone();
                  let resolved = theme_cfg.resolve();
                  let total_h = if theme_cfg.background_mode == BackgroundMode::Gradient {
@@ -3841,7 +3922,7 @@ index 40ab831..6abd1eb 100644
                          }
                          _ => None,
                      };
-@@ -4309,6 +5829,76 @@ impl Launcher {
+@@ -4309,6 +5847,76 @@ impl Launcher {
                  ]));
                  let mut cy = list_top - self.catalog.scroll;
  
@@ -3918,7 +3999,7 @@ index 40ab831..6abd1eb 100644
                  // 1. Live Interactive Theme Preview Card (with smooth pulse on change)
                  let pulse = 0.985 + 0.015 * self.anim.theme_pulse;
                  let prev_h = 96.0;
-@@ -4402,7 +5992,50 @@ impl Launcher {
+@@ -4402,7 +6010,50 @@ impl Launcher {
                  cy += prev_h + 14.0;
  
                  // 2. Appearance Mode (Dark Mode vs Light Mode) & Background Mode (Solid vs Gradient)
@@ -3970,7 +4051,7 @@ index 40ab831..6abd1eb 100644
                      let half = (content_w - 10.0) * 0.5;
                      let quarter = (half - 6.0) * 0.5;
                      for (i, (lbl, mode, active)) in [
-@@ -4699,19 +6332,36 @@ impl Launcher {
+@@ -4699,19 +6350,36 @@ impl Launcher {
                  );
                  cy += 22.0;
                  if cy + 44.0 >= list_top && cy <= list_bottom {
@@ -4017,7 +4098,7 @@ index 40ab831..6abd1eb 100644
                      }
                  }
                  cy += 44.0;
-@@ -4800,11 +6450,6 @@ impl Launcher {
+@@ -4800,11 +6468,6 @@ impl Launcher {
                  ui.set_clip(None);
              }
              SettingsCategory::Controls => {
@@ -4029,7 +4110,7 @@ index 40ab831..6abd1eb 100644
                  let style = touch_cfg.control_style;
                  let is_mcpe = style == crate::ha_launcher::client::touch::ControlStyle::Mcpe;
                  let is_goy = style == crate::ha_launcher::client::touch::ControlStyle::GoyControl;
-@@ -5085,6 +6730,13 @@ impl Launcher {
+@@ -5085,6 +6748,13 @@ impl Launcher {
                      ),
                  ];
  
@@ -4043,7 +4124,7 @@ index 40ab831..6abd1eb 100644
                  ui.set_clip(Some([
                      content_x - 2.0,
                      list_top,
-@@ -5211,6 +6863,7 @@ impl Launcher {
+@@ -5211,6 +6881,7 @@ impl Launcher {
                      }
                  }
  
@@ -4051,7 +4132,7 @@ index 40ab831..6abd1eb 100644
                  for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
                      let y = list_top + 74.0 + i as f32 * step_y - self.catalog.scroll;
                      if y + card_h < list_top || y > list_bottom {
-@@ -5227,6 +6880,7 @@ impl Launcher {
+@@ -5227,6 +6898,7 @@ impl Launcher {
                          title,
                          sub,
                          ctrl,
@@ -4059,7 +4140,7 @@ index 40ab831..6abd1eb 100644
                      );
                  }
                  ui.set_clip(None);
-@@ -5316,6 +6970,7 @@ impl Launcher {
+@@ -5316,6 +6988,7 @@ impl Launcher {
                      content_w + 4.0,
                      (list_bottom - list_top).max(1.0),
                  ]));
@@ -4067,7 +4148,7 @@ index 40ab831..6abd1eb 100644
                  for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
                      let y = list_top + i as f32 * step_y - self.catalog.scroll;
                      if y + card_h < list_top || y > list_bottom {
-@@ -5332,6 +6987,7 @@ impl Launcher {
+@@ -5332,6 +7005,7 @@ impl Launcher {
                          title,
                          sub,
                          ctrl,
@@ -4075,7 +4156,7 @@ index 40ab831..6abd1eb 100644
                      );
                  }
                  ui.set_clip(None);
-@@ -5394,6 +7050,7 @@ impl Launcher {
+@@ -5394,6 +7068,7 @@ impl Launcher {
                      content_w + 4.0,
                      (list_bottom - list_top).max(1.0),
                  ]));
@@ -4083,7 +4164,7 @@ index 40ab831..6abd1eb 100644
                  for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
                      let y = list_top + i as f32 * step_y - self.catalog.scroll;
                      if y + card_h < list_top || y > list_bottom {
-@@ -5410,6 +7067,7 @@ impl Launcher {
+@@ -5410,6 +7085,7 @@ impl Launcher {
                          title,
                          sub,
                          ctrl,
@@ -4091,7 +4172,7 @@ index 40ab831..6abd1eb 100644
                      );
                  }
                  ui.set_clip(None);
-@@ -5666,6 +7324,52 @@ impl Launcher {
+@@ -5666,6 +7342,52 @@ impl Launcher {
                  }
                  .into();
              }
@@ -4144,7 +4225,7 @@ index 40ab831..6abd1eb 100644
              Some(Action::ToggleMaxFpsMode) => {
                  self.catalog.config.max_fps_mode = !self.catalog.config.max_fps_mode;
                  if self.catalog.config.max_fps_mode {
-@@ -6246,6 +7950,10 @@ impl Launcher {
+@@ -6246,6 +7968,10 @@ impl Launcher {
                  self.catalog.offset = 0;
                  self.catalog.search(&self.home);
              }
@@ -4155,7 +4236,7 @@ index 40ab831..6abd1eb 100644
              Some(Action::FinishNameEdit) => {
                  if self.catalog.editing == Some("name") {
                      self.refresh_wardrobe_account();
-@@ -6603,6 +8311,14 @@ impl Launcher {
+@@ -6603,6 +8329,14 @@ impl Launcher {
                  self.catalog.config.save(&self.home)?;
                  self.catalog.status = "Theme reset to Horizon default (Obsidian Violet).".into();
              }
@@ -4170,7 +4251,7 @@ index 40ab831..6abd1eb 100644
              Some(Action::SkipIntro) => {
                  self.anim.intro_done = true;
              }
-@@ -7220,3 +8936,52 @@ fn wrap_text_lines(ui: &Ui, face: Face, size: f32, text: &str, max_w: f32) -> Ve
+@@ -7220,3 +8954,52 @@ fn wrap_text_lines(ui: &Ui, face: Face, size: f32, text: &str, max_w: f32) -> Ve
      }
      lines
  }
@@ -6588,7 +6669,7 @@ index 0000000..7c45e0b
 +}
 diff --git a/crates/horizon-client/src/ha_launcher/zl2_graphics.rs b/crates/horizon-client/src/ha_launcher/zl2_graphics.rs
 new file mode 100644
-index 0000000..2206097
+index 0000000..d626ead
 --- /dev/null
 +++ b/crates/horizon-client/src/ha_launcher/zl2_graphics.rs
 @@ -0,0 +1,1522 @@
@@ -7014,7 +7095,7 @@ index 0000000..2206097
 +        }
 +
 +        let dir = self.catalog.config.game_home(&self.home);
-+        let mut g = Graphics::load(&dir);
++        let mut g = Graphics::read(&dir);
 +        // The page's cached copy is stale the moment this writes: the next frame re-reads.
 +        forget_cache();
 +        let before = (g.frame_generation, g.taa, g.fxaa, g.resolution_scale);
@@ -8086,11 +8167,11 @@ index 0000000..2206097
 +            .as_ref()
 +            .is_some_and(|(at, _)| now.saturating_duration_since(*at) < CACHE_TTL);
 +        if !fresh {
-+            *cell = Some((now, Graphics::load(dir)));
++            *cell = Some((now, Graphics::read(dir)));
 +        }
 +        cell.as_ref()
 +            .map(|(_, g)| g.clone())
-+            .unwrap_or_else(|| Graphics::load(dir))
++            .unwrap_or_else(|| Graphics::read(dir))
 +    })
 +}
 +
@@ -8116,10 +8197,10 @@ index 0000000..2206097
 +}
 diff --git a/crates/horizon-client/src/ha_launcher/zl2_ingame.rs b/crates/horizon-client/src/ha_launcher/zl2_ingame.rs
 new file mode 100644
-index 0000000..baa5fe6
+index 0000000..af6174b
 --- /dev/null
 +++ b/crates/horizon-client/src/ha_launcher/zl2_ingame.rs
-@@ -0,0 +1,1160 @@
+@@ -0,0 +1,1183 @@
 +//! The in-game right-hand sidebar (ZLR's floating rail): frame generation, the frame rate, the
 +//! world's resolution scale, TAA / FXAA, the pacing mode and the way back to the launcher, over
 +//! the HUD of a world.
@@ -8323,9 +8404,11 @@ index 0000000..baa5fe6
 +    finger_point: Option<(f32, f32)>,
 +    /// The tap this frame chose, returned by `draw`.
 +    pending: Option<InGameAction>,
-+    /// The game's numbers: its frame rate, and `Renderer::frame_generation_share`.
++    /// The game's numbers: its frame rate, `Renderer::frame_generation_share`, and whether the
++    /// renderer is holding the made frames back (the frame rate under its floor).
 +    fps: f32,
 +    share: Option<f32>,
++    held: Option<bool>,
 +    /// The game's file as the panel last read it.
 +    gfx: Graphics,
 +    dir: PathBuf,
@@ -8340,7 +8423,7 @@ index 0000000..baa5fe6
 +impl InGameSidebar {
 +    pub(super) fn new() -> Self {
 +        let dir = Self::game_dir();
-+        let gfx = Graphics::load(&dir);
++        let gfx = Graphics::read(&dir);
 +        let text = std::fs::read_to_string(dir.join(graphics::FILE)).unwrap_or_default();
 +        Self {
 +            open: false,
@@ -8353,6 +8436,7 @@ index 0000000..baa5fe6
 +            pending: None,
 +            fps: 0.0,
 +            share: None,
++            held: None,
 +            gfx,
 +            dir,
 +            text,
@@ -8422,6 +8506,7 @@ index 0000000..baa5fe6
 +                &self.gfx,
 +                self.fps,
 +                self.share,
++                self.held,
 +                self.error.as_deref(),
 +                &mut hits,
 +            );
@@ -8510,9 +8595,10 @@ index 0000000..baa5fe6
 +    }
 +
 +    /// The game's frame rate, and the renderer's share of made frames.
-+    pub(super) fn observe(&mut self, fps: f32, made_share: Option<f32>) {
++    pub(super) fn observe(&mut self, fps: f32, made_share: Option<f32>, held: Option<bool>) {
 +        self.fps = fps;
 +        self.share = made_share;
++        self.held = held;
 +    }
 +
 +    /// Let go of everything: the app went to the background, or the screen went away.
@@ -8634,7 +8720,7 @@ index 0000000..baa5fe6
 +        self.read_at = Some(now);
 +        let text = std::fs::read_to_string(self.dir.join(graphics::FILE)).unwrap_or_default();
 +        if text != self.text {
-+            self.gfx = Graphics::load(&self.dir);
++            self.gfx = Graphics::read(&self.dir);
 +            self.text = text;
 +        }
 +    }
@@ -8642,7 +8728,7 @@ index 0000000..baa5fe6
 +    /// Loads the game's file, changes it, saves it, and checks that the file is what it saved:
 +    /// the file is the game's, so a save that never reached it is reported, not swallowed.
 +    fn change(&mut self, edit: impl FnOnce(&mut Graphics)) -> Result<(), String> {
-+        let mut g = Graphics::load(&self.dir);
++        let mut g = Graphics::read(&self.dir);
 +        let before = (
 +            g.frame_generation,
 +            g.taa,
@@ -8854,6 +8940,7 @@ index 0000000..baa5fe6
 +    g: &Graphics,
 +    fps: f32,
 +    share: Option<f32>,
++    held: Option<bool>,
 +    error: Option<&str>,
 +    hits: &mut Vec<Hit>,
 +) {
@@ -8939,14 +9026,15 @@ index 0000000..baa5fe6
 +        color::with_alpha(theme.text_muted, alpha),
 +        "fps",
 +    );
-+    let sub = match share {
-+        Some(s) if g.frame_generation != FrameGeneration::Off => format!(
++    let sub = match (g.frame_generation != FrameGeneration::Off, share) {
++        (false, _) => "frame generation off".to_owned(),
++        (true, _) if held == Some(true) => "held: the real frames are under the floor".to_owned(),
++        (true, Some(s)) => format!(
 +            "{} · {:.0}% made",
 +            g.frame_generation.label(),
 +            (s * 100.0).clamp(0.0, 100.0)
 +        ),
-+        Some(_) => format!("{:.0} fps drawn", fps),
-+        None => "frame generation off".to_owned(),
++        (true, None) => format!("{:.0} fps drawn", fps),
 +    };
 +    let sub = ui.fit_text(Face::Regular, 11.0, &sub, inner_w);
 +    ui.text(
@@ -9218,10 +9306,23 @@ index 0000000..baa5fe6
 +    pressed: bool,
 +    released: bool,
 +) -> bool {
-+    let mut ui = Ui::mobile(atlas, batch, (0.0, 0.0));
-+    let (w, h) = (ui.w, ui.h);
-+    let action = with(|sidebar| sidebar.draw(&mut ui, w, h, pointer, pressed, released));
-+    ui.finish();
++    // A bug here must never end a world: a panic in the sidebar is caught and the sidebar stays
++    // shut, while the game keeps drawing.
++    let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++        let mut ui = Ui::mobile(atlas, batch, (0.0, 0.0));
++        let (w, h) = (ui.w, ui.h);
++        let action = with(|sidebar| sidebar.draw(&mut ui, w, h, pointer, pressed, released));
++        ui.finish();
++        action
++    }));
++    let action = match drawn {
++        Ok(action) => action,
++        Err(_) => {
++            with(InGameSidebar::cancel);
++            log::error!("the in-game sidebar panicked; it stays closed");
++            return false;
++        }
++    };
 +    let back = matches!(action, Some(InGameAction::BackToLauncher));
 +    if let Some(action) = action {
 +        let _ = with(|sidebar| sidebar.handle(action));
@@ -9239,12 +9340,15 @@ index 0000000..baa5fe6
 +    released: bool,
 +) -> bool {
 +    let ui = Ui::mobile(atlas, batch, (0.0, 0.0));
-+    with(|sidebar| sidebar.finger(&ui, point_gui, down, released))
++    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++        with(|sidebar| sidebar.finger(&ui, point_gui, down, released))
++    }))
++    .unwrap_or(false)
 +}
 +
 +/// The frame rate the game measured, and `Renderer::frame_generation_share`.
-+pub(crate) fn observe(fps: f32, made_share: Option<f32>) {
-+    with(|sidebar| sidebar.observe(fps, made_share));
++pub(crate) fn observe(fps: f32, made_share: Option<f32>, held: Option<bool>) {
++    with(|sidebar| sidebar.observe(fps, made_share, held));
 +}
 +
 +/// Let go of the press: the app went to the background (`touch_release_all`).
