@@ -41,6 +41,13 @@ jobs:
         run: |
           cd src
           python3 packaging/android/build_apk.py --abi arm64-v8a --preview --profile fast
+      - name: Publish the APK as a release asset
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="zl2-${{ github.run_number }}"
+          gh release create "$tag" src/target/android/*.apk             --title "$tag" --notes "ZL2 build ${{ github.sha }}" || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
