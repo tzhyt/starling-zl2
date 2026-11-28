@@ -1,0 +1,48 @@
+name: build-apk
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: starling-client/starling
+          ref: starling
+          path: src
+          fetch-depth: 1
+      - name: Apply the ZL2 patch
+        run: cd src && git apply --binary --verbose "$GITHUB_WORKSPACE/starling-zl2.patch"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Android SDK, build-tools and NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "build-tools;35.0.0" "platforms;android-36" "ndk;28.2.13676358" > /dev/null
+      - name: Rust for Android
+        run: |
+          cd src
+          bash tools/ci/rustup_install.sh --profile minimal --component rust-src --target aarch64-linux-android
+          cargo install cargo-ndk --version 3.5.4 --locked
+      - name: Build the APK
+        run: |
+          cd src
+          python3 packaging/android/build_apk.py --abi arm64-v8a --preview --profile fast
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: starling-zl2-arm64
+          path: |
+            src/target/android/*.apk
+            src/target/android/*.txt
+          if-no-files-found: warn
