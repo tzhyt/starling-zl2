@@ -1,5 +1,5 @@
 diff --git a/crates/horizon-client-render/src/gfx.rs b/crates/horizon-client-render/src/gfx.rs
-index 44fd079..9b4b793 100644
+index 44fd079..e7e9301 100644
 --- a/crates/horizon-client-render/src/gfx.rs
 +++ b/crates/horizon-client-render/src/gfx.rs
 @@ -411,6 +411,8 @@ mod entity_source;
@@ -21,21 +21,37 @@ index 44fd079..9b4b793 100644
          self.surface = None;
          *self
              .spare_surface
-@@ -7463,6 +7468,13 @@ impl Renderer {
+@@ -7463,6 +7468,14 @@ impl Renderer {
      pub fn frame_generation_share(&self) -> Option<f32> {
          self.frame_gen.made_share
      }
 +
-+    /// Whether frame generation is holding its made frames back because the real ones are
-+    /// too slow (`FrameGen::frames_are_smooth`: under 45 fps): the setting is on and no
-+    /// made frame is shown. For the settings page and the debug overlay to say so.
++    /// Why frame generation is making no made frames though it is switched on
++    /// (`FrameGen::frames_are_smooth`), `None` while it makes them: the settings page and
++    /// the debug overlay say which (`HeldOff`).
 +    pub fn frame_generation_held_off(&self) -> Option<HeldOff> {
 +        self.frame_gen.held_off()
 +    }
++
      /// Frame generation on or off (FSR 3.1's frame interpolation).
      pub fn set_frame_generation(&mut self, on: bool) {
          if !on {
-@@ -8525,7 +8537,12 @@ impl Renderer {
+@@ -7470,6 +7483,14 @@ impl Renderer {
+         }
+         self.frame_gen.on = on;
+     }
++
++    /// The frame rate the limiter paces to, in frames a second (`0` or `260` and up: none).
++    /// Frame generation follows a low cap down, so a machine capped at 30 a second still
++    /// has made frames between its real ones (`FrameGen::set_frame_cap`). `settings.max_fps`,
++    /// applied with the rest of the graphics settings.
++    pub fn set_frame_cap(&mut self, fps: u32) {
++        self.frame_gen.set_frame_cap(fps);
++    }
+     /// `upscale`: output pixels per rendered pixel, for TAA to rebuild (1: native).
+     /// `sharpness`: how much TAA's upscaled picture is sharpened, 0..=1.
+     pub fn set_world_post(
+@@ -8525,7 +8546,12 @@ impl Renderer {
          // Frame generation: its present thread acquires and presents, this frame draws
          // into frames of its own. Not over menus that blur the frame, a shader pack's
          // own post passes, HDR (or the 16-bit frame it was started with) or the title screen.
@@ -48,7 +64,7 @@ index 44fd079..9b4b793 100644
              && !self.frame_gen.paused
              && self.hdr.is_none()
              && self.output.frame.format == self.config.format.remove_srgb_suffix()
-@@ -8533,6 +8550,10 @@ impl Renderer {
+@@ -8533,6 +8559,10 @@ impl Renderer {
              && frame.menu_blur.is_none()
              && self.pack_post.as_ref().is_none_or(|p| p.1.is_none())
              && self.native.as_ref().is_none_or(|n| n.post.is_none())
@@ -60,7 +76,7 @@ index 44fd079..9b4b793 100644
                  || self.config.usage.contains(wgpu::TextureUsages::COPY_DST));
          if !fg {
 diff --git a/crates/horizon-client-render/src/gfx/frame_gen.rs b/crates/horizon-client-render/src/gfx/frame_gen.rs
-index e205068..f868890 100644
+index e205068..43ea978 100644
 --- a/crates/horizon-client-render/src/gfx/frame_gen.rs
 +++ b/crates/horizon-client-render/src/gfx/frame_gen.rs
 @@ -6,6 +6,11 @@
@@ -169,7 +185,7 @@ index e205068..f868890 100644
          self.hand.clear();
          if let Some(motion) = &mut self.motion {
              motion.reset();
-@@ -189,11 +260,90 @@ impl FrameGen {
+@@ -189,11 +260,104 @@ impl FrameGen {
              .track(entities, spans, camera);
      }
  
@@ -182,8 +198,9 @@ index e205068..f868890 100644
 +    /// The frame rate cap the limiter paces to, in frames a second (`0` or `260` and up:
 +    /// no cap). The cutoff follows a low cap down (`cutoffs`), so a machine capped at 30 a
 +    /// second can still have made frames between its real ones.
-+    pub fn set_frame_cap(&mut self, fps: i32) {
-+        self.cap = fps;
++    pub fn set_frame_cap(&mut self, fps: u32) {
++        // A cap past `i32`'s range is no cap any display has: read it as one.
++        self.cap = i32::try_from(fps).unwrap_or(UNLIMITED_FPS);
 +    }
 +
 +    /// Records this frame's start (`now`, the render loop's own clock) and says whether the
@@ -204,9 +221,17 @@ index e205068..f868890 100644
 +            self.fps_at = (self.fps_at + 1) % FPS_SAMPLES;
 +        }
 +        self.frame_started = Some(now);
++        // The setting off: no made frame is coming, and a latched state would leave a stale
++        // "held off" on the page (and a log line) for a feature nobody asked for.
++        if !self.on {
++            self.held = None;
++            self.recovered = None;
++            return true;
++        }
 +        let (floor, resume) = cutoffs(self.cap);
 +        // A cap under the floor: no real frame can reach it, whatever the machine does.
-+        if (self.cap as f32) < floor {
++        let capped = self.cap > 0 && self.cap < UNLIMITED_FPS;
++        if capped && (self.cap as f32) < floor {
 +            if self.held != Some(HeldOff::Capped) {
 +                self.held = Some(HeldOff::Capped);
 +                self.recovered = None;
@@ -220,6 +245,11 @@ index e205068..f868890 100644
 +        }
 +        if self.fps_filled < FPS_SETTLED {
 +            return true;
++        }
++        // The cap is no longer under the floor: the machine is the reason now, if anything.
++        if self.held == Some(HeldOff::Capped) {
++            self.held = Some(HeldOff::LowFps);
++            self.recovered = None;
 +        }
 +        let fps = self.fps_filled as f32 / self.fps_total.as_secs_f32().max(f32::EPSILON);
 +        if self.held.is_some() {
@@ -260,7 +290,7 @@ index e205068..f868890 100644
          previous.map(|(p, pc)| super::world_post::reprojection(p, pc, current, camera).as_mat4())
      }
  
-@@ -299,7 +449,9 @@ impl FrameGen {
+@@ -299,7 +463,9 @@ impl FrameGen {
      ) -> bool {
          let gpu = self.gpu.as_mut().expect("world() ran this frame");
          post.finish_with(encoder, screen, &gpu.world_group, None);
@@ -271,7 +301,7 @@ index e205068..f868890 100644
          let reproject = camera.reproject.unwrap_or(Mat4::IDENTITY);
          let object_motion = self
              .motion
-@@ -393,6 +545,67 @@ impl FrameGen {
+@@ -393,6 +559,67 @@ impl FrameGen {
      }
  }
  
@@ -339,7 +369,7 @@ index e205068..f868890 100644
  /// A frame to draw into, like the swapchain's.
  fn frame(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgpu::Texture {
      device.create_texture(&wgpu::TextureDescriptor {
-@@ -541,6 +754,83 @@ mod tests {
+@@ -541,6 +768,116 @@ mod tests {
          }
      }
  
@@ -389,11 +419,12 @@ index e205068..f868890 100644
 +        ));
 +    }
 +
-+    /// The real frames' times: the cutoff holds the made frames back under 45 a second,
-+    /// and brings them back only after two seconds above 55.
++    /// The real frames' times: uncapped, the cutoff holds the made frames back under 45 a
++    /// second, and brings them back only after two seconds above 55.
 +    #[test]
 +    fn slow_real_frames_hold_the_made_ones_back() {
 +        let mut fg = FrameGen::new();
++        fg.on = true;
 +        let base = Instant::now();
 +        let mut at = 0_u64;
 +        let mut tick = |fg: &mut FrameGen, step: u64| {
@@ -406,7 +437,7 @@ index e205068..f868890 100644
 +            smooth = tick(&mut fg, 33);
 +        }
 +        assert!(!smooth);
-+        assert!(fg.held_off);
++        assert_eq!(fg.held_off(), Some(HeldOff::LowFps));
 +        // Fast enough, but not for two seconds yet: still held back.
 +        for _ in 0..200 {
 +            assert!(!tick(&mut fg, 10), "back on too early");
@@ -417,7 +448,39 @@ index e205068..f868890 100644
 +            back |= tick(&mut fg, 10);
 +        }
 +        assert!(back);
-+        assert!(!fg.held_off);
++        assert_eq!(fg.held_off(), None);
++    }
++
++    /// The cutoff follows the frame rate cap down: 30 a second leaves 24 (a machine capped
++    /// there can still have made frames), 24 is the lowest, and a high cap changes nothing
++    /// (a cap is a ceiling the machine need not reach).
++    #[test]
++    fn the_cutoff_follows_the_frame_rate_cap() {
++        assert_eq!(cutoffs(0), (MIN_FPS, RESUME_FPS));
++        assert_eq!(cutoffs(260), (MIN_FPS, RESUME_FPS));
++        assert_eq!(cutoffs(30), (24.0, 29.0));
++        assert_eq!(cutoffs(40), (32.0, 39.0));
++        assert_eq!(cutoffs(60), (MIN_FPS, 53.0));
++        assert_eq!(cutoffs(120), (MIN_FPS, 53.0));
++        assert_eq!(cutoffs(20).0, 24.0, "never below the lowest floor");
++    }
++
++    /// A cap under the floor is named as the reason: no real frame of a 20 a second cap can
++    /// reach 24, so the made frames stay off and the page can say the cap is the reason.
++    #[test]
++    fn a_cap_under_the_floor_is_the_reason() {
++        let mut fg = FrameGen::new();
++        fg.on = true;
++        fg.set_frame_cap(20);
++        let base = Instant::now();
++        for i in 0..40 {
++            fg.frames_are_smooth(base + Duration::from_millis(i * 50));
++        }
++        assert_eq!(fg.held_off(), Some(HeldOff::Capped));
++        // Raised past the floor: off for a slow machine's reason no more.
++        fg.set_frame_cap(60);
++        fg.frames_are_smooth(base + Duration::from_millis(2000));
++        assert_ne!(fg.held_off(), Some(HeldOff::Capped));
 +    }
 +
      /// A swing lands halfway; a hand still on screen while the camera turns stays still;
@@ -601,6 +664,20 @@ index c1947c7..4e02128 100644
      }
  
      fn interface_insets(&self, batch: &HudBatch) -> [f32; 4] {
+diff --git a/crates/horizon-client/src/game/interface/options.rs b/crates/horizon-client/src/game/interface/options.rs
+index 2b3a74b..8f33968 100644
+--- a/crates/horizon-client/src/game/interface/options.rs
++++ b/crates/horizon-client/src/game/interface/options.rs
+@@ -822,6 +822,9 @@ impl Game<'_> {
+             r.set_frame_generation(
+                 s.horizon.frame_generation != horizon_client::graphics::FrameGeneration::Off,
+             );
++            // Frame generation holds its made frames back below a fraction of this cap, so a
++            // player who caps at 30 still gets them (`FrameGen::frames_are_smooth`).
++            r.set_frame_cap(s.max_fps);
+             r.set_hdr_lighting(s.horizon.hdr_lighting);
+             // Where it is offered (`Renderer::gpu_culling_offer`); unchanged, it does nothing.
+             // Auto has it on while its measurements say so (`GpuCullingAuto`), and starts over
 diff --git a/crates/horizon-client/src/game/starling/mobile_controls/mod.rs b/crates/horizon-client/src/game/starling/mobile_controls/mod.rs
 index d57a5bb..af14baf 100644
 --- a/crates/horizon-client/src/game/starling/mobile_controls/mod.rs
@@ -819,7 +896,7 @@ index 8b4f811..42d7751 100644
      }
      fn exiting(&mut self, _events: &ActiveEventLoop) {}
 diff --git a/crates/horizon-client/src/ha_launcher/launcher_pages.rs b/crates/horizon-client/src/ha_launcher/launcher_pages.rs
-index 40ab831..ec36dc5 100644
+index 40ab831..df7e22a 100644
 --- a/crates/horizon-client/src/ha_launcher/launcher_pages.rs
 +++ b/crates/horizon-client/src/ha_launcher/launcher_pages.rs
 @@ -390,6 +390,17 @@ pub(super) enum Action {
@@ -1539,7 +1616,8 @@ index 40ab831..ec36dc5 100644
 +                eq_btn_rect[1] + 9.0,
 +                18.0,
 +                my3_accent(),
-+            );
+             );
+-            let label = ui.fit_text(Face::Medium, 13.5, page.name(), nw - 42.0);
 +            self.targets.push((eq_btn_rect, Action::OpenControlEditor));
 +
 +            let brand_w = (eq_btn_rect[0] - 66.0).max(70.0);
@@ -1552,8 +1630,7 @@ index 40ab831..ec36dc5 100644
 +                30.0,
 +                my3_muted(),
 +                &fitted_version,
-             );
--            let label = ui.fit_text(Face::Medium, 13.5, page.name(), nw - 42.0);
++            );
 +
 +            // Top-right Account Selector Pill with circular avatar head, username, and chevron.
 +            ui.rounded(pill_x, pill_y, pill_w, pill_h, pill_h * 0.5, my3_surface());
@@ -2445,10 +2522,65 @@ index 40ab831..ec36dc5 100644
                  }
                  button(
                      ui,
-@@ -3780,6 +4425,111 @@ impl Launcher {
+@@ -3751,33 +4396,619 @@ impl Launcher {
+             &fit_err,
          );
-     }
  
+-        // Bottom Action Buttons: Close | Open Reports | Export ZIP
+-        let btn_y = my + mh - 46.0;
+-        let bw3 = (gw - 16.0) / 3.0;
+-        button(
+-            ui,
+-            &mut self.targets,
+-            [gx, btn_y, bw3, 36.0],
+-            "Close",
+-            Action::CloseDiagnosticsSummary,
+-            false,
+-        );
+-        button(
+-            ui,
+-            &mut self.targets,
+-            [gx + bw3 + 8.0, btn_y, bw3, 36.0],
+-            "Open Reports",
+-            Action::OpenReportsFolder,
+-            false,
+-        );
+-        button(
+-            ui,
+-            &mut self.targets,
+-            [gx + (bw3 + 8.0) * 2.0, btn_y, bw3, 36.0],
+-            "Export ZIP",
+-            Action::ExportDiagnostics,
+-            true,
++        // Bottom Action Buttons: Close | Open Reports | Export ZIP
++        let btn_y = my + mh - 46.0;
++        let bw3 = (gw - 16.0) / 3.0;
++        button(
++            ui,
++            &mut self.targets,
++            [gx, btn_y, bw3, 36.0],
++            "Close",
++            Action::CloseDiagnosticsSummary,
++            false,
++        );
++        button(
++            ui,
++            &mut self.targets,
++            [gx + bw3 + 8.0, btn_y, bw3, 36.0],
++            "Open Reports",
++            Action::OpenReportsFolder,
++            false,
++        );
++        button(
++            ui,
++            &mut self.targets,
++            [gx + (bw3 + 8.0) * 2.0, btn_y, bw3, 36.0],
++            "Export ZIP",
++            Action::ExportDiagnostics,
++            true,
++        );
++    }
++
 +    /// ZL2's settings rail, drawn inside a settings page: 88 dp wide, starting 8 dp in and 12 dp
 +    /// under the page header, items 8 dp apart, and two 40 %-wide hairlines at 40 % alpha that
 +    /// split the list into display / setup / system. The selected item is an `accent_soft` plate.
@@ -2554,10 +2686,489 @@ index 40ab831..ec36dc5 100644
 +        });
 +    }
 +
++    /// ZL2's section title bar: pure 14 dp Medium text on a 48 dp plate inside the 72 dp slot a
++    /// header gets in the row list, so the pitch stays uniform with the rows it names.
++    fn zl2_theme_header(ui: &mut Ui, x: f32, y: f32, w: f32, title: &str) {
++        let bar = [x, y + 12.0, w, 48.0];
++        ui.rounded(bar[0], bar[1], bar[2], bar[3], 16.0, my3_surface());
++        ui.text(
++            Face::Medium,
++            14.0,
++            x + 16.0,
++            bar[1] + (bar[3] - 14.0 * 1.45) * 0.5,
++            my3_text(),
++            title,
++        );
++    }
++
++    /// One 72 dp row of the ZL2 theme page — the settings page's row shape (14 dp title over an
++    /// 11 dp subtitle at 70 %, no outline) — and the 40 dp rectangle its control goes in.
++    fn zl2_theme_row(
++        ui: &mut Ui,
++        x: f32,
++        y: f32,
++        w: f32,
++        pos: GroupPos,
++        title: &str,
++        subtitle: &str,
++        ctrl_w: f32,
++    ) -> [f32; 4] {
++        zl2_group_card(ui, [x, y, w, 72.0], pos, my3_card_bg());
++        let ctrl_w = ctrl_w.clamp(96.0, (w - 170.0).max(96.0));
++        let text_max = (w - ctrl_w - 48.0).max(80.0);
++        let fitted = ui.fit_text(Face::SemiBold, 14.0, title, text_max);
++        ui.text(
++            Face::SemiBold,
++            14.0,
++            x + 16.0,
++            y + 16.0,
++            my3_text(),
++            &fitted,
++        );
++        let fitted_sub = ui.fit_text(Face::Regular, 11.0, subtitle, text_max);
++        ui.text(
++            Face::Regular,
++            11.0,
++            x + 16.0,
++            y + 38.0,
++            color::with_alpha(my3_muted(), 0.7),
++            &fitted_sub,
++        );
++        [x + w - ctrl_w - 16.0, y + 16.0, ctrl_w, 40.0]
++    }
++
++    /// ZL2's theme page: four 28/4/2 groups of 72 dp rows and no live-preview card. The scroll
++    /// height is the sum of the groups, so it always matches what is drawn, and the IME keeps its
++    /// target in view by row index instead of the old hard-coded pixel offsets.
++    fn draw_zl2_theme_page(
++        &mut self,
++        ui: &mut Ui,
++        content_x: f32,
++        content_w: f32,
++        list_top: f32,
++        list_bottom: f32,
++        ime_top_dp: Option<f32>,
++    ) {
++        use crate::ha_launcher::client::ui_theme::{
++            BackgroundMode, GradientDirection, ThemeAppearance, ThemePreset, color,
++        };
++        use crate::ha_launcher::ui_skin::LauncherSkin;
++
++        // A row, the 2 dp seam between two rows of a group, and the air between two groups.
++        const ROW: f32 = 72.0;
++        const SEAM: f32 = 2.0;
++        const GAP: f32 = 12.0;
++        const PRESET_GAP: f32 = 8.0;
++
++        let cfg = self.catalog.config.theme.clone();
++        let resolved = cfg.resolve();
++        let cols: usize = if content_w >= 420.0 {
++            3
++        } else if content_w >= 260.0 {
++            2
++        } else {
++            1
++        };
++        let preset_rows = ThemePreset::ALL.len().div_ceil(cols);
++        let grid_h = preset_rows as f32 * ROW + preset_rows.saturating_sub(1) as f32 * PRESET_GAP;
++
++        // Group heights: a header slot, then the rows two dp apart.
++        let g1 = ROW + SEAM + ROW + SEAM + ROW + SEAM + ROW;
++        let g2 = ROW + SEAM + grid_h;
++        let g3 = ROW + SEAM + 6.0 * ROW + 5.0 * SEAM;
++        let g4 = ROW + SEAM + 4.0 * ROW + 3.0 * SEAM;
++        let total = g1 + GAP + g2 + GAP + g3 + GAP + g4;
++
++        let extra_ime = if ime_top_dp.is_some() { 200.0 } else { 0.0 };
++        let max_scroll = (total + extra_ime - (list_bottom - list_top)).max(0.0);
++        let fields_top = list_top + g1 + GAP + g2 + GAP + ROW + SEAM;
++        let field_row = |index: usize| fields_top + index as f32 * (ROW + SEAM);
++
++        // Keep the focused hex field above the IME: the row is known by index, not by offset.
++        if let Some(ime_y) = ime_top_dp {
++            let target = match self.catalog.editing {
++                Some("theme_accent") => Some(0),
++                Some("theme_bg") => Some(1),
++                Some("theme_surface") => Some(2),
++                Some("theme_grad_start") => Some(3),
++                Some("theme_grad_mid") => Some(4),
++                Some("theme_grad_end") => Some(5),
++                _ => None,
++            };
++            if let Some(index) = target {
++                let raw_y = field_row(index);
++                if raw_y - self.catalog.scroll + ROW > ime_y - 12.0 {
++                    self.catalog.scroll =
++                        (raw_y + ROW - (ime_y - 16.0)).clamp(0.0, max_scroll);
++                }
++            }
++        }
++        self.catalog.scroll = self.catalog.scroll.clamp(0.0, max_scroll);
++        self.list_view = Some([list_top, list_bottom, max_scroll]);
++
++        ui.clipped(
++            [
++                content_x - 2.0,
++                list_top,
++                content_w + 4.0,
++                (list_bottom - list_top).max(1.0),
++            ],
++            |ui| {
++                let mut cy = list_top - self.catalog.scroll;
++
++                // 1. Appearance: the shell, the light/dark choice and the backdrop mode.
++                Self::zl2_theme_header(ui, content_x, cy, content_w, "Appearance");
++                cy += ROW + SEAM;
++                let skin = self.catalog.config.skin;
++                let r = Self::zl2_theme_row(
++                    ui,
++                    content_x,
++                    cy,
++                    content_w,
++                    GroupPos::First,
++                    "Launcher layout",
++                    "Classic sidebar, or the ZL2 top bar and dock",
++                    220.0,
++                );
++                let skins: [(&str, bool, Action); 2] = LauncherSkin::ALL.map(|option| {
++                    (
++                        option.label(),
++                        option == skin,
++                        Action::SetLauncherSkin(option),
++                    )
++                });
++                zl2_segments(
++                    ui,
++                    &mut self.targets,
++                    &mut self.list_targets,
++                    [r[0], r[1], r[2], 40.0],
++                    &skins,
++                );
++                cy += ROW + SEAM;
++                let r = Self::zl2_theme_row(
++                    ui,
++                    content_x,
++                    cy,
++                    content_w,
++                    GroupPos::Middle,
++                    "Appearance",
++                    "Dark or light surface palette",
++                    220.0,
++                );
++                let modes: [(&str, bool, Action); 2] = [
++                    (
++                        "Dark",
++                        !resolved.is_light,
++                        Action::SetThemeAppearance(ThemeAppearance::Dark),
++                    ),
++                    (
++                        "Light",
++                        resolved.is_light,
++                        Action::SetThemeAppearance(ThemeAppearance::Light),
++                    ),
++                ];
++                zl2_segments(
++                    ui,
++                    &mut self.targets,
++                    &mut self.list_targets,
++                    [r[0], r[1], r[2], 40.0],
++                    &modes,
++                );
++                cy += ROW + SEAM;
++                let r = Self::zl2_theme_row(
++                    ui,
++                    content_x,
++                    cy,
++                    content_w,
++                    GroupPos::Last,
++                    "Backdrop",
++                    "One solid colour, or a gradient of two or three",
++                    220.0,
++                );
++                let backdrops: [(&str, bool, Action); 2] = [
++                    (
++                        "Solid",
++                        cfg.background_mode == BackgroundMode::Solid,
++                        Action::SetThemeBackgroundMode(BackgroundMode::Solid),
++                    ),
++                    (
++                        "Gradient",
++                        cfg.background_mode == BackgroundMode::Gradient,
++                        Action::SetThemeBackgroundMode(BackgroundMode::Gradient),
++                    ),
++                ];
++                zl2_segments(
++                    ui,
++                    &mut self.targets,
++                    &mut self.list_targets,
++                    [r[0], r[1], r[2], 40.0],
++                    &backdrops,
++                );
++                cy += ROW + GAP;
++
++                // 2. The presets: cards with a colour dot, three to a row when there is room.
++                Self::zl2_theme_header(ui, content_x, cy, content_w, "Preset themes");
++                cy += ROW + SEAM;
++                let card_w = (content_w - PRESET_GAP * (cols - 1) as f32) / cols as f32;
++                for (index, preset) in ThemePreset::ALL.into_iter().enumerate() {
++                    let col = index % cols;
++                    let row = index / cols;
++                    let rect = [
++                        content_x + col as f32 * (card_w + PRESET_GAP),
++                        cy + row as f32 * (ROW + PRESET_GAP),
++                        card_w,
++                        ROW,
++                    ];
++                    let active = cfg.preset == preset;
++                    self.list_targets
++                        .push((rect, Action::SelectThemePreset(preset)));
++                    if rect[1] + ROW < list_top || rect[1] > list_bottom {
++                        continue;
++                    }
++                    ui.rounded(
++                        rect[0],
++                        rect[1],
++                        rect[2],
++                        rect[3],
++                        16.0,
++                        if active {
++                            my3_accent_soft()
++                        } else {
++                            my3_card_bg()
++                        },
++                    );
++                    if active {
++                        ui.stroke_rounded(
++                            rect[0],
++                            rect[1],
++                            rect[2],
++                            rect[3],
++                            16.0,
++                            1.8,
++                            my3_accent(),
++                        );
++                    }
++                    let (p_bg, _, p_acc, _, _, _, _) = preset.palette_rgb();
++                    ui.rounded(
++                        rect[0] + 12.0,
++                        rect[1] + 24.0,
++                        24.0,
++                        24.0,
++                        12.0,
++                        color::hex(p_bg, 255),
++                    );
++                    ui.rounded(
++                        rect[0] + 19.0,
++                        rect[1] + 31.0,
++                        10.0,
++                        10.0,
++                        5.0,
++                        color::hex(p_acc, 255),
++                    );
++                    let fitted = ui.fit_text(
++                        Face::SemiBold,
++                        12.5,
++                        preset.label(),
++                        (card_w - 56.0).max(24.0),
++                    );
++                    ui.text(
++                        Face::SemiBold,
++                        12.5,
++                        rect[0] + 44.0,
++                        rect[1] + (ROW - 12.5 * 1.45) * 0.5,
++                        my3_text(),
++                        &fitted,
++                    );
++                    if let Some(clip) = ui.clip_rect(rect) {
++                        self.targets
++                            .push((clip, Action::SelectThemePreset(preset)));
++                    }
++                }
++                cy += grid_h + GAP;
++
++                // 3. Custom colours: one row per value, the hex field on the right.
++                Self::zl2_theme_header(ui, content_x, cy, content_w, "Custom");
++                cy += ROW + SEAM;
++                let fields: [(&str, &str, &str, &str, &str); 6] = [
++                    (
++                        "Accent colour",
++                        "Buttons, highlights and switches",
++                        cfg.custom_accent_hex.as_str(),
++                        "theme_accent",
++                        "#9A7BFF",
++                    ),
++                    (
++                        "Background colour",
++                        "The page behind every card",
++                        cfg.custom_bg_hex.as_str(),
++                        "theme_bg",
++                        "#13111C",
++                    ),
++                    (
++                        "Card colour",
++                        "Panels, rows and plates",
++                        cfg.custom_surface_hex.as_str(),
++                        "theme_surface",
++                        "#1D192B",
++                    ),
++                    (
++                        "Gradient start",
++                        "First stop of the backdrop",
++                        cfg.gradient_start_hex.as_str(),
++                        "theme_grad_start",
++                        "#1A1333",
++                    ),
++                    (
++                        "Gradient mid",
++                        if cfg.use_three_stops {
++                            "Middle stop of the backdrop"
++                        } else {
++                            "Middle stop (three-stop is off)"
++                        },
++                        cfg.gradient_mid_hex.as_str(),
++                        "theme_grad_mid",
++                        "#3A2C5A",
++                    ),
++                    (
++                        "Gradient end",
++                        "Last stop of the backdrop",
++                        cfg.gradient_end_hex.as_str(),
++                        "theme_grad_end",
++                        "#0B0912",
++                    ),
++                ];
++                for (index, (title, subtitle, value, field, hint)) in
++                    fields.into_iter().enumerate()
++                {
++                    let row_y = cy + index as f32 * (ROW + SEAM);
++                    let r = Self::zl2_theme_row(
++                        ui,
++                        content_x,
++                        row_y,
++                        content_w,
++                        GroupPos::of(index, 6),
++                        title,
++                        subtitle,
++                        122.0,
++                    );
++                    let active = self.catalog.editing == Some(field);
++                    let field_rect = ui.text_field(r[0], r[1], r[2], 40.0, "", value, hint, active);
++                    if let Some(clip) = ui.clip_rect(field_rect) {
++                        self.targets.push((clip, Action::Field(field)));
++                    }
++                    self.list_targets.push((field_rect, Action::Field(field)));
++                }
++                cy += 6.0 * ROW + 5.0 * SEAM + GAP;
++
++                // 4. Advanced: gradient direction, the third stop, its position, then Reset.
++                Self::zl2_theme_header(ui, content_x, cy, content_w, "Advanced");
++                cy += ROW + SEAM;
++                {
++                    // The four directions need the whole width on a phone, so this row stacks
++                    // its title over the segments instead of putting them side by side.
++                    zl2_group_card(
++                        ui,
++                        [content_x, cy, content_w, ROW],
++                        GroupPos::First,
++                        my3_card_bg(),
++                    );
++                    let fitted =
++                        ui.fit_text(Face::SemiBold, 14.0, "Gradient direction", content_w - 32.0);
++                    ui.text(
++                        Face::SemiBold,
++                        14.0,
++                        content_x + 16.0,
++                        cy + 10.0,
++                        my3_text(),
++                        &fitted,
++                    );
++                    let dirs: [(&str, bool, Action); 4] = GradientDirection::ALL.map(|dir| {
++                        (
++                            dir.label(),
++                            cfg.gradient_direction == dir,
++                            Action::SetGradientDirection(dir),
++                        )
++                    });
++                    zl2_segments(
++                        ui,
++                        &mut self.targets,
++                        &mut self.list_targets,
++                        [content_x + 16.0, cy + 36.0, content_w - 32.0, 30.0],
++                        &dirs,
++                    );
++                }
++                cy += ROW + SEAM;
++                let r = Self::zl2_theme_row(
++                    ui,
++                    content_x,
++                    cy,
++                    content_w,
++                    GroupPos::Middle,
++                    "Three-stop gradient",
++                    "Add a middle colour between the two stops",
++                    56.0,
++                );
++                let toggle_rect = [r[0], r[1] + 4.0, r[2], 32.0];
++                toggle(
++                    ui,
++                    &mut self.targets,
++                    toggle_rect,
++                    cfg.use_three_stops,
++                    Action::ToggleGradientThreeStops,
++                );
++                self.list_targets
++                    .push((toggle_rect, Action::ToggleGradientThreeStops));
++                cy += ROW + SEAM;
++                let r = Self::zl2_theme_row(
++                    ui,
++                    content_x,
++                    cy,
++                    content_w,
++                    GroupPos::Middle,
++                    "Middle stop position",
++                    "Where the third colour sits",
++                    122.0,
++                );
++                let mid = format!("{:.0}% ›", cfg.gradient_mid_pos * 100.0);
++                let mid_rect = [r[0], r[1], r[2], 40.0];
++                button(
++                    ui,
++                    &mut self.targets,
++                    mid_rect,
++                    &mid,
++                    Action::StepGradientMidPos(1),
++                    false,
++                );
++                self.list_targets
++                    .push((mid_rect, Action::StepGradientMidPos(1)));
++                cy += ROW + SEAM;
++                let r = Self::zl2_theme_row(
++                    ui,
++                    content_x,
++                    cy,
++                    content_w,
++                    GroupPos::Last,
++                    "Reset theme",
++                    "Back to the default palette, colours and stops",
++                    140.0,
++                );
++                let reset_rect = [r[0], r[1], r[2], 40.0];
++                button(
++                    ui,
++                    &mut self.targets,
++                    reset_rect,
++                    "Reset",
++                    Action::ResetTheme,
++                    false,
++                );
++                self.list_targets.push((reset_rect, Action::ResetTheme));
++            },
+         );
++        ui.set_clip(None);
+     }
+ 
      /// Revamped Settings tab matching `45062.jpg` with 2-column MY3 category cards
-     /// and dedicated sub-pages for Video, Launcher, Controls, Experimental, and Diagnostics.
-     #[allow(clippy::too_many_arguments)]
-@@ -3794,10 +4544,11 @@ impl Launcher {
+@@ -3794,10 +5025,11 @@ impl Launcher {
          ime_top_dp: Option<f32>,
      ) {
          let cat = self.catalog.settings_category;
@@ -2570,7 +3181,7 @@ index 40ab831..ec36dc5 100644
                  content_x,
                  62.0 + slide_y,
                  my3_text(),
-@@ -3846,7 +4597,9 @@ impl Launcher {
+@@ -3846,7 +5078,9 @@ impl Launcher {
              let grid_top = 98.0 + slide_y;
              let gap_x = 14.0;
              let gap_y = 12.0;
@@ -2581,7 +3192,7 @@ index 40ab831..ec36dc5 100644
              let card_w = if cols == 2 {
                  (content_w - gap_x) * 0.5
              } else {
-@@ -3861,35 +4614,60 @@ impl Launcher {
+@@ -3861,35 +5095,60 @@ impl Launcher {
                  let cy = grid_top + row as f32 * (card_h + gap_y);
                  let rect = [cx, cy, card_w, card_h];
  
@@ -2628,6 +3239,11 @@ index 40ab831..ec36dc5 100644
 -                    0.75,
 -                    my3_border(),
 -                );
+-
+-                let text_x = cx + 68.0;
+-                let text_max = (card_w - 82.0).max(60.0);
+-                let fitted_title = ui.fit_text(Face::SemiBold, 15.5, title, text_max);
+-                let fitted_sub = ui.fit_text(Face::Regular, 12.5, subtitle, text_max);
 +                if !zl2 {
 +                    ui.rounded(
 +                        cx + 54.0,
@@ -2638,11 +3254,7 @@ index 40ab831..ec36dc5 100644
 +                        my3_border(),
 +                    );
 +                }
- 
--                let text_x = cx + 68.0;
--                let text_max = (card_w - 82.0).max(60.0);
--                let fitted_title = ui.fit_text(Face::SemiBold, 15.5, title, text_max);
--                let fitted_sub = ui.fit_text(Face::Regular, 12.5, subtitle, text_max);
++
 +                // ZL2 drops the divider and pulls the text in behind the icon; its titles are
 +                // 16 dp over 12 dp body, one step up from the classic card.
 +                let text_x = if zl2 { cx + 48.0 } else { cx + 68.0 };
@@ -2659,7 +3271,7 @@ index 40ab831..ec36dc5 100644
                      text_x,
                      text_block_y,
                      my3_text(),
-@@ -3897,9 +4675,9 @@ impl Launcher {
+@@ -3897,9 +5156,9 @@ impl Launcher {
                  );
                  ui.text(
                      Face::Regular,
@@ -2671,7 +3283,7 @@ index 40ab831..ec36dc5 100644
                      my3_muted(),
                      &fitted_sub,
                  );
-@@ -3911,39 +4689,102 @@ impl Launcher {
+@@ -3911,39 +5170,102 @@ impl Launcher {
          }
  
          // Sub-category Header Bar with hierarchical Back button
@@ -2800,11 +3412,10 @@ index 40ab831..ec36dc5 100644
  
          let game_home = self.catalog.config.game_home(&self.home);
          let opts =
-@@ -3983,8 +4824,21 @@ impl Launcher {
+@@ -3983,8 +5305,20 @@ impl Launcher {
                      _ => "Fancy ›",
                  };
                  let game_anim_off = c.disable_game_animations || touch_cfg.disable_game_animations;
-+                // One tap for the three ways people actually play: balanced, cooler, or fastest.
 +                let perf_preset = if c.battery_perf_mode {
 +                    "Power saver ›"
 +                } else if c.max_fps_mode {
@@ -2822,7 +3433,7 @@ index 40ab831..ec36dc5 100644
                      (
                          "DISPLAY, RESOLUTION & RENDERER PIPELINE",
                          "Hardware GPU backend, 3D resolution scale, refresh rate & display geometry",
-@@ -3995,6 +4849,11 @@ impl Launcher {
+@@ -3995,6 +5329,11 @@ impl Launcher {
                          "Hardware GPU driver pipeline used when launching Minecraft",
                          SettingControl::Button(&renderer_str, Action::Renderer, true),
                      ),
@@ -2834,7 +3445,7 @@ index 40ab831..ec36dc5 100644
                      (
                          "Client resolution scale",
                          "3D framebuffer resolution percentage (also adjustable live in-game via Floating Menu)",
-@@ -4030,6 +4889,11 @@ impl Launcher {
+@@ -4030,6 +5369,11 @@ impl Launcher {
                          "Chunk visibility, simulation radius, FOV, framerate & animation controls",
                          SettingControl::SectionHeader("Minecraft Video", Icon::Shaders),
                      ),
@@ -2846,7 +3457,7 @@ index 40ab831..ec36dc5 100644
                      (
                          "Render Distance",
                          "Visible chunk radius (6–8 chunks recommended on Mali-G52 with shaders)",
-@@ -4060,6 +4924,11 @@ impl Launcher {
+@@ -4060,6 +5404,11 @@ impl Launcher {
                              plus_action: Action::FovDelta(5.0),
                          },
                      ),
@@ -2858,7 +3469,7 @@ index 40ab831..ec36dc5 100644
                      (
                          "Graphics Quality Preset",
                          "Cycle between Fast, Fancy and Fabulous rendering modes",
-@@ -4100,6 +4969,7 @@ impl Launcher {
+@@ -4100,6 +5449,7 @@ impl Launcher {
                      content_w + 4.0,
                      (list_bottom - list_top).max(1.0),
                  ]));
@@ -2866,7 +3477,7 @@ index 40ab831..ec36dc5 100644
                  for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
                      let y = list_top + i as f32 * step_y - self.catalog.scroll;
                      if y + card_h < list_top || y > list_bottom {
-@@ -4116,6 +4986,7 @@ impl Launcher {
+@@ -4116,6 +5466,7 @@ impl Launcher {
                          title,
                          sub,
                          ctrl,
@@ -2874,22 +3485,15 @@ index 40ab831..ec36dc5 100644
                      );
                  }
                  ui.set_clip(None);
-@@ -4158,6 +5029,14 @@ impl Launcher {
+@@ -4158,6 +5509,7 @@ impl Launcher {
                      c.server.clone()
                  };
                  let game_anim_off = c.disable_game_animations || touch_cfg.disable_game_animations;
 +                // One tap for the three ways people actually play: balanced, cooler, or fastest.
-+                let perf_preset = if c.battery_perf_mode {
-+                    "Power saver ›"
-+                } else if c.max_fps_mode {
-+                    "Max FPS ›"
-+                } else {
-+                    "Balanced ›"
-+                };
  
                  let rows: [(&str, &str, SettingControl<'_>); 13] = [
                      (
-@@ -4246,6 +5125,7 @@ impl Launcher {
+@@ -4246,6 +5598,7 @@ impl Launcher {
                      content_w + 4.0,
                      (list_bottom - list_top).max(1.0),
                  ]));
@@ -2897,7 +3501,7 @@ index 40ab831..ec36dc5 100644
                  for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
                      let y = list_top + i as f32 * step_y - self.catalog.scroll;
                      if y + card_h < list_top || y > list_bottom {
-@@ -4262,6 +5142,7 @@ impl Launcher {
+@@ -4262,6 +5615,7 @@ impl Launcher {
                          title,
                          sub,
                          ctrl,
@@ -2905,7 +3509,7 @@ index 40ab831..ec36dc5 100644
                      );
                  }
                  ui.set_clip(None);
-@@ -4275,18 +5156,18 @@ impl Launcher {
+@@ -4275,18 +5629,18 @@ impl Launcher {
                  let theme_cfg = self.catalog.config.theme.clone();
                  let resolved = theme_cfg.resolve();
                  let total_h = if theme_cfg.background_mode == BackgroundMode::Gradient {
@@ -2929,7 +3533,7 @@ index 40ab831..ec36dc5 100644
                          }
                          _ => None,
                      };
-@@ -4309,6 +5190,76 @@ impl Launcher {
+@@ -4309,6 +5663,76 @@ impl Launcher {
                  ]));
                  let mut cy = list_top - self.catalog.scroll;
  
@@ -3006,7 +3610,7 @@ index 40ab831..ec36dc5 100644
                  // 1. Live Interactive Theme Preview Card (with smooth pulse on change)
                  let pulse = 0.985 + 0.015 * self.anim.theme_pulse;
                  let prev_h = 96.0;
-@@ -4402,7 +5353,50 @@ impl Launcher {
+@@ -4402,7 +5826,50 @@ impl Launcher {
                  cy += prev_h + 14.0;
  
                  // 2. Appearance Mode (Dark Mode vs Light Mode) & Background Mode (Solid vs Gradient)
@@ -3058,7 +3662,7 @@ index 40ab831..ec36dc5 100644
                      let half = (content_w - 10.0) * 0.5;
                      let quarter = (half - 6.0) * 0.5;
                      for (i, (lbl, mode, active)) in [
-@@ -4699,19 +5693,36 @@ impl Launcher {
+@@ -4699,19 +6166,36 @@ impl Launcher {
                  );
                  cy += 22.0;
                  if cy + 44.0 >= list_top && cy <= list_bottom {
@@ -3105,7 +3709,7 @@ index 40ab831..ec36dc5 100644
                      }
                  }
                  cy += 44.0;
-@@ -4800,11 +5811,6 @@ impl Launcher {
+@@ -4800,11 +6284,6 @@ impl Launcher {
                  ui.set_clip(None);
              }
              SettingsCategory::Controls => {
@@ -3117,7 +3721,7 @@ index 40ab831..ec36dc5 100644
                  let style = touch_cfg.control_style;
                  let is_mcpe = style == crate::ha_launcher::client::touch::ControlStyle::Mcpe;
                  let is_goy = style == crate::ha_launcher::client::touch::ControlStyle::GoyControl;
-@@ -5085,6 +6091,13 @@ impl Launcher {
+@@ -5085,6 +6564,13 @@ impl Launcher {
                      ),
                  ];
  
@@ -3131,7 +3735,7 @@ index 40ab831..ec36dc5 100644
                  ui.set_clip(Some([
                      content_x - 2.0,
                      list_top,
-@@ -5211,6 +6224,7 @@ impl Launcher {
+@@ -5211,6 +6697,7 @@ impl Launcher {
                      }
                  }
  
@@ -3139,7 +3743,7 @@ index 40ab831..ec36dc5 100644
                  for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
                      let y = list_top + 74.0 + i as f32 * step_y - self.catalog.scroll;
                      if y + card_h < list_top || y > list_bottom {
-@@ -5227,6 +6241,7 @@ impl Launcher {
+@@ -5227,6 +6714,7 @@ impl Launcher {
                          title,
                          sub,
                          ctrl,
@@ -3147,7 +3751,7 @@ index 40ab831..ec36dc5 100644
                      );
                  }
                  ui.set_clip(None);
-@@ -5316,6 +6331,7 @@ impl Launcher {
+@@ -5316,6 +6804,7 @@ impl Launcher {
                      content_w + 4.0,
                      (list_bottom - list_top).max(1.0),
                  ]));
@@ -3155,7 +3759,7 @@ index 40ab831..ec36dc5 100644
                  for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
                      let y = list_top + i as f32 * step_y - self.catalog.scroll;
                      if y + card_h < list_top || y > list_bottom {
-@@ -5332,6 +6348,7 @@ impl Launcher {
+@@ -5332,6 +6821,7 @@ impl Launcher {
                          title,
                          sub,
                          ctrl,
@@ -3163,7 +3767,7 @@ index 40ab831..ec36dc5 100644
                      );
                  }
                  ui.set_clip(None);
-@@ -5394,6 +6411,7 @@ impl Launcher {
+@@ -5394,6 +6884,7 @@ impl Launcher {
                      content_w + 4.0,
                      (list_bottom - list_top).max(1.0),
                  ]));
@@ -3171,7 +3775,7 @@ index 40ab831..ec36dc5 100644
                  for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
                      let y = list_top + i as f32 * step_y - self.catalog.scroll;
                      if y + card_h < list_top || y > list_bottom {
-@@ -5410,6 +6428,7 @@ impl Launcher {
+@@ -5410,6 +6901,7 @@ impl Launcher {
                          title,
                          sub,
                          ctrl,
@@ -3179,7 +3783,7 @@ index 40ab831..ec36dc5 100644
                      );
                  }
                  ui.set_clip(None);
-@@ -5666,6 +6685,52 @@ impl Launcher {
+@@ -5666,6 +7158,52 @@ impl Launcher {
                  }
                  .into();
              }
@@ -3232,7 +3836,7 @@ index 40ab831..ec36dc5 100644
              Some(Action::ToggleMaxFpsMode) => {
                  self.catalog.config.max_fps_mode = !self.catalog.config.max_fps_mode;
                  if self.catalog.config.max_fps_mode {
-@@ -6603,6 +7668,14 @@ impl Launcher {
+@@ -6603,6 +8141,14 @@ impl Launcher {
                  self.catalog.config.save(&self.home)?;
                  self.catalog.status = "Theme reset to Horizon default (Obsidian Violet).".into();
              }
@@ -3264,39 +3868,37 @@ index 563505c..1473937 100644
  pub(crate) mod browser;
 diff --git a/crates/horizon-client/src/ha_launcher/skin_zl2.rs b/crates/horizon-client/src/ha_launcher/skin_zl2.rs
 new file mode 100644
-index 0000000..e748ab3
+index 0000000..a9cbe96
 --- /dev/null
 +++ b/crates/horizon-client/src/ha_launcher/skin_zl2.rs
-@@ -0,0 +1,830 @@
+@@ -0,0 +1,865 @@
 +//! The ZL2 shell: ZalithLauncher 2's Material 3 Expressive layout, drawn with this launcher's
 +//! own `Ui` primitives.
 +//!
 +//! The reference is [`LauncherSkin::Zl2`](crate::ha_launcher::ui_skin::LauncherSkin::Zl2): a 40 dp
-+//! top bar (the page's title on the left, four icon buttons on the right — files, multiplayer,
-+//! downloads and settings), and a home page that is a card grid beside a 30% action menu: the
-+//! version card on the left, the player's skin above the account card and the version row on the
-+//! right. **There is no navigation rail**, and no centred destination pill either: ZL2's navigation
-+//! is a title plus icon buttons.
++//! top bar with the page's title on the left and four icon entries on the right (files,
++//! multiplayer, downloads, settings — the selected one opening into an icon + label pill), and a
++//! home page that is a card grid beside a 30% action menu: the version card on the left, the
++//! player's skin above the account card and the version row on the right. **There is no navigation
++//! rail** and no centred destination group: ZL2's navigation is a title plus icon buttons.
 +//!
-+//! The home grid keeps ZL2's own 6 dp margin; the other pages take the 16 dp margin the launcher
-+//! hands them. The skin keeps the measurements its Compose screens define and nothing else; every
-+//! colour comes from the active Starling theme, so the shell works with all of them, light or
-+//! dark.
++//! A page swap here is a hard cut: `launcher_pages` replaces `catalog.page` and the old page is
++//! gone on the next frame. The shell therefore draws every page settled on its first frame (alpha
++//! 1, no offset) instead of animating a page in from nothing, which is what left the content
++//! blank for a frame; the 110 ms exit + 30 ms gap + 350/200 ms entrance would need the caller to
++//! keep drawing the outgoing page. The top bar's pill is the one thing that still animates on a
++//! swap: it opens at the new entry over 220 ms and never slides across the bar from the old one.
 +//!
-+//! The same goes for time (ZL2's `SwapTimeline.kt` and `_Easing.kt`): the new page's blocks arrive
-+//! 25 ms one behind the other over 350 ms with `EnterTranslateEasing` — five sixteenths of the
-+//! fast-out curve and eleven sixteenths of `EaseOutBack(3)` — and fade in over the shorter 200 ms
-+//! of that. `AnimState` keeps no page age, so the home page times its own entrance here; the
-+//! outgoing page's 110 ms exit and the 30 ms gap after it need the caller to keep drawing the old
-+//! page, which a skin cannot, so they are constants here for it. Every press shrinks its control
-+//! to 98% (an inset rectangle; this API has no transform) under a white 8% wash.
++//! Every colour comes from the active Starling theme, so the shell works with all of them, light
++//! or dark. A press shrinks its control to 98% (an inset rectangle; this API has no transform)
++//! under a white 8% wash, and eases back over 80 ms after the finger lifts.
 +use super::Launcher;
 +use super::pages::Action;
 +use super::*;
 +use crate::ha_launcher::catalog::{Page, SettingsCategory};
 +use crate::ha_launcher::client::hud::rgba;
 +use crate::ha_launcher::client::ui_theme::{Icon, color};
-+use crate::ha_launcher::ui_skin::{LauncherSkin, ease_out_back, ease_out_fluent, stagger};
++use crate::ha_launcher::ui_skin::{LauncherSkin, ease_out_back, ease_out_fluent};
 +use std::cell::Cell;
 +use std::time::Instant;
 +
@@ -3306,12 +3908,14 @@ index 0000000..e748ab3
 +const TOP_H: f32 = 40.0;
 +/// The title starts 16 dp in on the home page, and after the back/home buttons elsewhere.
 +const TOP_INSET: f32 = 16.0;
-+/// The last icon button sits 12 dp off the right edge.
++/// The last icon entry sits 12 dp off the right edge.
 +const TOP_END: f32 = 12.0;
-+/// Every top-bar icon is a 40 dp circle (`IconButton` filling the bar's height).
++/// An unselected entry is a 40 dp circle (`IconButton` filling the bar's height).
 +const TOP_BTN: f32 = 40.0;
 +const TOP_BTN_GAP: f32 = 8.0;
 +const TOP_ICON: f32 = 24.0;
++/// How long the selected entry takes to open into its pill.
++const TOP_PILL_SECS: f32 = 0.22;
 +
 +// ---- The home page, in dp ----
 +
@@ -3332,99 +3936,84 @@ index 0000000..e748ab3
 +/// Between the skin preview and the account group.
 +const SKIN_GAP: f32 = 12.0;
 +
-+// ---- ZL2's motion, in seconds (`SwapTimeline.kt` at its default 1.0x speed) ----
-+/// The old page's exit: each block takes 70 ms to leave (`EXIT_ITEM`), 15 ms behind the one
-+/// before it, that stagger capped at 40 ms — so the whole exit is 110 ms (`EXIT_WINDOW`).
-+const MOTION_EXIT_ITEM: f32 = 0.07;
-+/// The stagger of the exit and its cap. A page swap here replaces the page with a hard cut, so
-+/// the skin never draws the outgoing one; the numbers stay for the caller that keeps it.
-+#[allow(dead_code)]
-+const MOTION_EXIT_STAGGER: f32 = 0.015;
-+#[allow(dead_code)]
-+const MOTION_EXIT_STAGGER_CAP: f32 = 0.04;
-+const MOTION_EXIT_WINDOW: f32 = MOTION_EXIT_ITEM + MOTION_EXIT_STAGGER_CAP;
-+/// The 30 ms of empty page between the exit and the entrance (`GAP`), also the caller's to use.
-+#[allow(dead_code)]
-+const MOTION_GAP: f32 = 0.03;
-+/// The entrance: 350 ms of travel for each new block (`ENTER_ITEM`); the longest window of the
-+/// three, which is why it is not the one called `MOTION_LONG`.
-+const MOTION_MEDIUM: f32 = 0.35;
-+/// The entrance's fade (`ENTER_ALPHA`): 200 ms, shorter than the travel it is laid over, so a
-+/// block is solid before it stops moving.
-+const MOTION_LONG: f32 = 0.2;
-+/// ZL2's `ENTER_STAGGER`: each block waits this long behind the one before it…
-+const MOTION_STAGGER: f32 = 0.025;
-+/// …up to `ENTER_STAGGER_CAP`, so a long page still arrives together rather than trickling in.
-+const MOTION_STAGGER_CAP: f32 = 0.25;
-+/// How far below its place an entering block starts, in dp, and travels up from.
-+const ENTER_RISE: f32 = 16.0;
++// ---- Motion, in seconds ----
++/// A released control eases its press back over this long, ZL2's `ScalingActionButton` release.
++const PRESS_RECOVER: f32 = 0.08;
 +/// A dialog's scrim is at full strength this far into its entrance: ZL2's 110 ms exit window
 +/// against its 350 ms enter, so the page is covered while the card is still growing.
-+const MODAL_SCRIM_AT: f32 = MOTION_EXIT_WINDOW / MOTION_MEDIUM;
++const MODAL_SCRIM_AT: f32 = 0.31;
 +
-+/// The four icon entries on the right of the top bar, in ZL2's order: files, multiplayer,
-+/// downloads, settings.
-+const TOP_ACTIONS: [(Icon, Action); 4] = [
-+    (Icon::Folder, Action::Page(Page::Installed)),
-+    (Icon::Gamepad, Action::Account),
-+    (Icon::Packs, Action::Page(Page::Mods)),
-+    (Icon::Settings, Action::Page(Page::Settings)),
++/// The four entries on the right of the top bar, in ZL2's order: files, multiplayer, downloads,
++/// settings, with the label the selected one opens into.
++const TOP_ACTIONS: [(Icon, &str, Action); 4] = [
++    (Icon::Folder, "Files", Action::Page(Page::Installed)),
++    (Icon::Gamepad, "Account", Action::Account),
++    (Icon::Packs, "Downloads", Action::Page(Page::Mods)),
++    (Icon::Settings, "Settings", Action::Page(Page::Settings)),
 +];
 +
 +thread_local! {
-+    /// When the home page's entrance began, and the `page_fade` the frame before it: a page swap
-+    /// is the only thing that sends `page_fade` back to 0, so that is the skin's cue to restart
-+    /// the clock (`AnimState` has no page age to read).
-+    static HOME_ENTER: Cell<(Option<Instant>, f32)> =
-+        Cell::new((None, 1.0));
++    /// The selected top-bar entry and how far its pill has opened: the index the tween belongs
++    /// to, the width it started from (0 = a 40 dp circle) and when. A page swap gives it a new
++    /// index and restarts it at 0, so the pill opens at the new icon instead of sliding across
++    /// the bar from the old one. `i32::MIN` is the "nothing drawn yet" first frame.
++    static TOP_PILL: Cell<(i32, f32, Instant)> = Cell::new((i32::MIN, 1.0, Instant::now()));
++
++    /// Whether the pointer was down on the previous frame, and when it last went up: a control
++    /// under it eases its 0.98 press back over [`PRESS_RECOVER`].
++    static PRESS_HELD: Cell<bool> = const { Cell::new(false) };
++    static PRESS_RELEASED: Cell<Option<Instant>> = const { Cell::new(None) };
 +}
 +
-+/// A theme colour at a block's current entrance opacity: `Ui` has no global alpha, so every
-+/// colour of a fading block goes through here.
++/// A theme colour at a block's current opacity: `Ui` has no global alpha, so every colour of a
++/// fading block goes through here.
 +fn fade(c: u32, alpha: f32) -> u32 {
 +    color::with_alpha(c, alpha.clamp(0.0, 1.0))
-+}
-+
-+/// One block of a page entrance at its age: how opaque it is now, and how far below its place it
-+/// still is (dp, negative where the overshoot carries it past).
-+///
-+/// [`stagger`] is ZL2's `ENTER_ITEM` — 350 ms of travel with `EnterTranslateEasing`, 25 ms behind
-+/// the block before and capped at 250 ms — while the fade is the shorter `ENTER_ALPHA` on the same
-+/// clock, so a block is solid before it lands.
-+fn reveal(age: f32, index: usize) -> (f32, f32) {
-+    let travel = stagger(age, index);
-+    let delay = (index as f32 * MOTION_STAGGER).min(MOTION_STAGGER_CAP);
-+    let alpha = ease_out_fluent(((age - delay) / MOTION_LONG).clamp(0.0, 1.0));
-+    (alpha, (1.0 - travel) * ENTER_RISE)
-+}
-+
-+/// Seconds since the home page's entrance began. `page_fade` only ever rises while a swap runs
-+/// and is reset to 0 for each one, so a frame that sees it fall (or sees it below 1 for the first
-+/// time) restarts the clock; the very first frame of a run has had no swap at all, and shows a
-+/// settled page instead of blinking in from nothing.
-+fn home_enter_age(page_fade: f32) -> f32 {
-+    /// Past every block's delay plus its travel: everything is fully in by then.
-+    const SETTLED: f32 = MOTION_MEDIUM + MOTION_STAGGER_CAP;
-+    let now = Instant::now();
-+    HOME_ENTER.with(|cell| {
-+        let (start, last) = cell.get();
-+        let fading = page_fade < 0.99;
-+        let restart = fading && (last >= 0.99 || page_fade < last - 0.001);
-+        let start = if restart { Some(now) } else { start };
-+        cell.set((start, page_fade));
-+        start.map_or(SETTLED, |t| now.saturating_duration_since(t).as_secs_f32())
-+    })
 +}
 +
 +/// A card-grid cell: columns are whole and even, at least four, so the first and last column sit
 +/// exactly on the grid's edges and a cell is as close to [`GRID_CELL`] as the width allows.
 +fn grid_cell(width: f32) -> f32 {
 +    let width = width.max(1.0);
-+    let mut columns = ((width / GRID_CELL).round() as usize).max(4);
++    let mut columns = ((width / GRID_CELL).round().max(1.0) as usize).max(4);
 +    if columns % 2 == 1 {
 +        columns += 1;
 +    }
 +    width / columns as f32
++}
++
++/// Which top-bar entry the page lights: files, downloads or settings; the account entry is not a
++/// page, and skins has no entry at all (`-1`, the pill collapses).
++fn top_selection(page: Page) -> i32 {
++    match page {
++        Page::Installed => 0,
++        Page::Mods | Page::Packs | Page::Shaders => 2,
++        Page::Settings => 3,
++        _ => -1,
++    }
++}
++
++/// How far the selected entry's pill has opened, 0..1, eased over [`TOP_PILL_SECS`]. A new
++/// selection restarts it at 0 on the very same frame, so the pill appears at the new icon rather
++/// than sliding there; the first frame after launch is already settled.
++fn top_pill_grow(selected: i32) -> f32 {
++    let now = Instant::now();
++    TOP_PILL.with(|cell| {
++        let (mut index, mut from, mut start) = cell.get();
++        if index != selected {
++            let first = index == i32::MIN;
++            index = selected;
++            from = if first || selected < 0 { 1.0 } else { 0.0 };
++            start = now;
++        }
++        cell.set((index, from, start));
++        if selected < 0 {
++            return 0.0;
++        }
++        let p =
++            (now.saturating_duration_since(start).as_secs_f32() / TOP_PILL_SECS).clamp(0.0, 1.0);
++        from + (1.0 - from) * ease_out_fluent(p)
++    })
 +}
 +
 +/// The child half of a settings page's "parent - child" title (`SettingsScreen`'s rail labels).
@@ -3443,11 +4032,12 @@ index 0000000..e748ab3
 +
 +impl Launcher {
 +    /// The ZL2 top bar: on a sub-page a back and a home button, then the title; on the home page
-+    /// the title alone; and four 40 dp icon buttons on the right — files, multiplayer, downloads
-+    /// and settings, as `MainScreen.kt` lays them out.
++    /// the title alone; and four entries on the right — files, multiplayer, downloads and
++    /// settings, the selected one open as an icon + label pill, as `MainScreen.kt` lays them out.
 +    pub(super) fn draw_zl2_header(&mut self, ui: &mut Ui, w: f32, _h: f32) {
 +        let th = crate::ha_launcher::client::ui_theme::active_theme();
 +        let w = w.max(0.0);
++        self.track_pointer();
 +        let home = self.catalog.page == Page::Play;
 +        let mut title_x = TOP_INSET;
 +        if !home {
@@ -3460,28 +4050,86 @@ index 0000000..e748ab3
 +            title_x = 12.0 + TOP_BTN * 2.0 + 16.0;
 +        }
 +
-+        let right_w = TOP_BTN * 4.0 + TOP_BTN_GAP * 3.0;
-+        let right_x = (w - TOP_END - right_w).max(title_x);
-+        for (i, (icon, action)) in TOP_ACTIONS.iter().enumerate() {
-+            let rect = [
-+                right_x + i as f32 * (TOP_BTN + TOP_BTN_GAP),
-+                0.0,
-+                TOP_BTN,
-+                TOP_BTN,
-+            ];
-+            let selected = matches!(action, Action::Page(page) if *page == self.catalog.page);
-+            self.zl2_icon_button(ui, rect, *icon, selected);
++        // The right group: the selected entry grows from its 40 dp circle into a label pill, and
++        // the group stays 12 dp off the right edge, so its left edge is what moves.
++        let selected = top_selection(self.catalog.page);
++        let grow = top_pill_grow(selected);
++        let mut widths = [TOP_BTN; 4];
++        let mut total = TOP_BTN_GAP * 3.0;
++        for (i, (_, label, _)) in TOP_ACTIONS.iter().enumerate() {
++            let text = ui.fit_text(Face::Medium, 13.0, *label, 96.0);
++            let text_w = ui.measure(Face::Medium, 13.0, &text);
++            let expanded = (62.0 + text_w).max(TOP_BTN);
++            widths[i] = if i as i32 == selected {
++                TOP_BTN + (expanded - TOP_BTN) * grow
++            } else {
++                TOP_BTN
++            };
++            total += widths[i];
++        }
++        let start_x = (w - TOP_END - total).max(title_x);
++        let mut x = start_x;
++        for (i, (icon, label, action)) in TOP_ACTIONS.iter().enumerate() {
++            let iw = widths[i];
++            let rect = [x, 0.0, iw, TOP_BTN];
++            let amount = self.press_amount(ui, rect);
++            let [bx, by, bw, bh] = pressed_rect(rect, amount);
++            let is_selected = i as i32 == selected;
++            if is_selected && grow > 0.01 {
++                ui.rounded(
++                    bx,
++                    by,
++                    bw,
++                    bh,
++                    bh.max(0.0) * 0.5,
++                    fade(th.surface_selected, grow),
++                );
++            }
++            let icon_x = if is_selected {
++                bx + 16.0
++            } else {
++                bx + (bw - TOP_ICON).max(0.0) * 0.5
++            };
++            ui.icon(
++                *icon,
++                icon_x,
++                by + (bh - TOP_ICON).max(0.0) * 0.5,
++                TOP_ICON,
++                if is_selected {
++                    th.accent
++                } else {
++                    th.text_muted
++                },
++            );
++            if is_selected && grow > 0.6 {
++                let text = ui.fit_text(Face::Medium, 13.0, *label, (bw - 74.0).max(4.0));
++                let alpha = ((grow - 0.6) / 0.4).clamp(0.0, 1.0);
++                ui.clipped([bx, by, bw, bh], |ui| {
++                    ui.text(
++                        Face::Medium,
++                        13.0,
++                        bx + 46.0,
++                        by + (bh - 13.0 * 1.45).max(0.0) * 0.5,
++                        fade(th.accent, alpha),
++                        &text,
++                    );
++                });
++            }
++            if amount > 0.01 {
++                press_wash(ui, [bx, by, bw, bh], bh * 0.5, amount);
++            }
 +            self.targets.push((rect, *action));
++            x += iw + TOP_BTN_GAP;
 +        }
 +
 +        let title = self.zl2_title();
-+        let title_w = (right_x - 8.0 - title_x).max(20.0);
++        let title_w = (start_x - 8.0 - title_x).max(20.0);
 +        let fitted = ui.fit_text(Face::Medium, 16.0, &title, title_w);
 +        ui.text(
 +            Face::Medium,
 +            16.0,
 +            title_x,
-+            (TOP_H - 16.0 * 1.45) * 0.5,
++            (TOP_H - 16.0 * 1.45).max(0.0) * 0.5,
 +            th.text_primary,
 +            &fitted,
 +        );
@@ -3498,9 +4146,9 @@ index 0000000..e748ab3
 +    /// ZalithLauncher 2's home: the card grid on the left, the action menu on the right, the
 +    /// 7:3 split of `LauncherScreen`.
 +    ///
-+    /// The ZL2 shell has no rail, so the page's margin is the grid's own 6 dp whatever the caller
-+    /// computed for the rail it used to have; `_x`/`_w` stay in the signature so that call site can
-+    /// change on its own.
++    /// The ZL2 shell draws the page settled on its first frame: a page swap replaces the old page
++    /// on the spot, so a fade-in from zero would only show the background. The grid's own 6 dp is
++    /// the page margin; `_x`/`_w` stay in the signature for the caller's layout.
 +    pub(super) fn draw_zl2_home(&mut self, ui: &mut Ui, _x: f32, _w: f32, h: f32, slide_y: f32) {
 +        let screen_w = ui.w.max(0.0);
 +        let top = TOP_H + slide_y;
@@ -3510,41 +4158,44 @@ index 0000000..e748ab3
 +        let dock_x = (screen_w - DOCK_MARGIN - dock_w).max(0.0);
 +        let dock_y = top + DOCK_MARGIN;
 +        let dock_h = (h - top - DOCK_MARGIN * 2.0).max(160.0);
-+        let age = home_enter_age(self.anim.page_fade);
-+        self.draw_zl2_grid(ui, top, dock_x, h - top, age);
-+        self.draw_zl2_action_menu(ui, dock_x, dock_y, dock_w, dock_h, age);
++        self.draw_zl2_grid(ui, top, dock_x, h - top);
++        self.draw_zl2_action_menu(ui, dock_x, dock_y, dock_w, dock_h);
 +    }
 +
 +    /// The left column: ZL2's `CardGrid`, with the version card on it. One version is one card;
 +    /// with no other versions there is nothing else to draw, and no empty card pretending there
-+    /// is.
-+    fn draw_zl2_grid(&mut self, ui: &mut Ui, top: f32, right: f32, height: f32, age: f32) {
++    /// is. (A second card would sit 6 dp to the right of this one.)
++    fn draw_zl2_grid(&mut self, ui: &mut Ui, top: f32, right: f32, height: f32) {
 +        let grid_w = (right - GRID_PAD * 2.0).max(0.0);
 +        let grid_h = (height - GRID_PAD * 2.0).max(0.0);
 +        if grid_w < 48.0 || grid_h < 48.0 {
 +            return;
 +        }
 +        let cell = grid_cell(grid_w);
-+        let columns = (grid_w / cell).round().max(1.0);
-+        let card_w = (cell * CARD_SPAN.min(columns)).min(grid_w);
-+        let card_h = (cell * CARD_ROWS).min(grid_h);
-+        self.draw_zl2_version_card(ui, GRID_PAD, top + GRID_PAD, card_w, card_h, age);
++        let columns = (grid_w / cell.max(0.001)).round().max(1.0);
++        let card_w = (cell * CARD_SPAN.min(columns)).min(grid_w).max(0.0);
++        let card_h = (cell * CARD_ROWS).min(grid_h).max(0.0);
++        self.draw_zl2_version_card(ui, GRID_PAD, top + GRID_PAD, card_w, card_h);
 +    }
 +
 +    /// ZL2's version card (`VersionCardContent`'s shape): the instance's name, the game version,
 +    /// a line about it, and the round play button at the bottom-right. The card itself opens the
 +    /// version settings; the button starts the game.
-+    fn draw_zl2_version_card(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32, h: f32, age: f32) {
++    fn draw_zl2_version_card(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32, h: f32) {
 +        let th = crate::ha_launcher::client::ui_theme::active_theme();
-+        let (alpha, rise) = reveal(age, 0);
-+        let rect = [x, y + rise, w.max(0.0), h.max(0.0)];
-+        let held = self.holding(ui, rect);
-+        let [x, y, w, h] = if held { pressed_rect(rect) } else { rect };
++        let rect = [x, y, w.max(0.0), h.max(0.0)];
++        let amount = self.press_amount(ui, rect);
++        let [x, y, w, h] = pressed_rect(rect, amount);
 +        let radius = LauncherSkin::ZL2_CARD_RADIUS;
-+        ui.rounded(x, y, w, h, radius, fade(th.surface, alpha));
-+        ui.border(x, y, w, h, radius, fade(th.border, alpha));
++        ui.rounded(x, y, w, h, radius, th.surface);
++        ui.border(x, y, w, h, radius, th.border);
 +
-+        let play = [x + w - 14.0 - 40.0, y + h - 14.0 - 40.0, 40.0, 40.0];
++        let play = [
++            (x + w - 54.0).max(x + 14.0),
++            (y + h - 54.0).max(y + 14.0),
++            40.0,
++            40.0,
++        ];
 +        let text_w = (play[0] - 12.0 - (x + 14.0)).max(40.0);
 +        let title = ui.fit_text(Face::Medium, 14.0, &self.profile_title(), text_w);
 +        ui.text(
@@ -3552,7 +4203,7 @@ index 0000000..e748ab3
 +            14.0,
 +            x + 14.0,
 +            y + 12.0,
-+            fade(th.text_primary, alpha),
++            th.text_primary,
 +            &title,
 +        );
 +        let version = ui.fit_text(Face::Regular, 11.0, "Minecraft 26.3", text_w);
@@ -3561,7 +4212,7 @@ index 0000000..e748ab3
 +            11.0,
 +            x + 14.0,
 +            y + 36.0,
-+            fade(th.text_muted, alpha * 0.7),
++            color::with_alpha(th.text_muted, 0.7),
 +            &version,
 +        );
 +        let summary = ui.fit_text(Face::Regular, 11.0, &self.profile_summary(), text_w);
@@ -3570,25 +4221,16 @@ index 0000000..e748ab3
 +            11.0,
 +            x + 14.0,
 +            y + 54.0,
-+            fade(th.text_muted, alpha * 0.7),
++            color::with_alpha(th.text_muted, 0.7),
 +            &summary,
 +        );
 +
-+        let held_play = self.holding(ui, play);
-+        let [px, py, pw, ph] = if held_play { pressed_rect(play) } else { play };
-+        ui.rounded(px, py, pw, ph, 20.0, fade(th.accent, alpha));
-+        ui.icon(
-+            Icon::Play,
-+            px + 11.0,
-+            py + 11.0,
-+            18.0,
-+            fade(th.on_accent, alpha),
-+        );
-+        if held_play {
-+            press_wash(ui, [px, py, pw, ph], 20.0);
-+        }
-+        if held {
-+            press_wash(ui, [x, y, w, h], radius);
++        let amount = self.press_amount(ui, play);
++        let [px, py, pw, ph] = pressed_rect(play, amount);
++        ui.rounded(px, py, pw, ph, 20.0, th.accent);
++        ui.icon(Icon::Play, px + 11.0, py + 11.0, 18.0, th.on_accent);
++        if amount > 0.01 {
++            press_wash(ui, [px, py, pw, ph], 20.0, amount);
 +        }
 +        self.targets.push((rect, Action::Profile));
 +        self.targets.push((play, Action::Play));
@@ -3597,7 +4239,7 @@ index 0000000..e748ab3
 +    /// ZL2's action menu: the player's skin above, then the account card and the version row as
 +    /// one 28/4 group. No tile shortcuts and no swap control — the menu is the instance's, not a
 +    /// launcher toolbar.
-+    fn draw_zl2_action_menu(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32, h: f32, age: f32) {
++    fn draw_zl2_action_menu(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32, h: f32) {
 +        let th = crate::ha_launcher::client::ui_theme::active_theme();
 +        let (x, w, h) = (x.max(0.0), w.max(0.0), h.max(0.0));
 +        let account = self.zl2_account_name();
@@ -3605,38 +4247,21 @@ index 0000000..e748ab3
 +        let group_y = (y + h - group_h).max(y);
 +        let preview_h = (group_y - y - SKIN_GAP).max(0.0);
 +
-+        // The 3D/2D skin preview: a large player head, revealed from its centre as the page
-+        // enters. It is a placeholder for the rendered model ZL2 draws here.
++        // The 3D/2D skin preview: a large player head — a placeholder for the rendered model ZL2
++        // draws here. It is on the page from the first frame, like the rest of the shell.
 +        if preview_h >= 48.0 && w >= 48.0 {
-+            let (alpha, rise) = reveal(age, 1);
 +            let head = (w * 0.62).min(preview_h * 0.62).clamp(40.0, 200.0);
-+            let hx = x + (w - head) * 0.5;
-+            let hy = y + (preview_h - head) * 0.5 + rise;
-+            let k = alpha.clamp(0.0, 1.0);
-+            if k > 0.02 {
-+                ui.clipped(
-+                    [
-+                        hx + head * (1.0 - k) * 0.5,
-+                        hy + head * (1.0 - k) * 0.5,
-+                        head * k,
-+                        head * k,
-+                    ],
-+                    |ui| ui.avatar_head_2d(hx, hy, head, &account),
-+                );
-+            }
++            ui.avatar_head_2d(
++                x + (w - head).max(0.0) * 0.5,
++                y + (preview_h - head).max(0.0) * 0.5,
++                head,
++                &account,
++            );
 +        }
 +
-+        let (group_alpha, _) = reveal(age, 2);
 +        let radius = LauncherSkin::ZL2_CARD_RADIUS;
-+        ui.rounded(
-+            x,
-+            group_y,
-+            w,
-+            group_h,
-+            radius,
-+            fade(th.surface, group_alpha),
-+        );
-+        ui.border(x, group_y, w, group_h, radius, fade(th.border, group_alpha));
++        ui.rounded(x, group_y, w, group_h, radius, th.surface);
++        ui.border(x, group_y, w, group_h, radius, th.border);
 +
 +        // The account card: 38 dp face, the name at titleSmall, the account type at labelSmall
 +        // 70%, and 8 dp of padding — `AccountAvatarRow`'s geometry.
@@ -3646,25 +4271,14 @@ index 0000000..e748ab3
 +            (w - GROUP_PAD * 2.0).max(0.0),
 +            ACCOUNT_H,
 +        ];
-+        let held = self.holding(ui, account_rect);
-+        let [ax, ay, aw, ah] = if held {
-+            pressed_rect(account_rect)
-+        } else {
-+            account_rect
-+        };
-+        ui.rounded(ax, ay, aw, ah, 20.0, fade(th.surface_bright, group_alpha));
-+        ui.avatar_head_2d(ax + 8.0, ay + (ah - 38.0) * 0.5, 38.0, &account);
++        let amount = self.press_amount(ui, account_rect);
++        let [ax, ay, aw, ah] = pressed_rect(account_rect, amount);
++        ui.rounded(ax, ay, aw, ah, 20.0, th.surface_bright);
++        ui.avatar_head_2d(ax + 8.0, ay + (ah - 38.0).max(0.0) * 0.5, 38.0, &account);
 +        let text_x = ax + 58.0;
 +        let text_w = (aw - 58.0 - 8.0).max(20.0);
 +        let name = ui.fit_text(Face::Medium, 14.0, &account, text_w);
-+        ui.text(
-+            Face::Medium,
-+            14.0,
-+            text_x,
-+            ay + 8.0,
-+            fade(th.text_primary, group_alpha),
-+            &name,
-+        );
++        ui.text(Face::Medium, 14.0, text_x, ay + 8.0, th.text_primary, &name);
 +        let kind = if self.login.signed_in {
 +            "Microsoft account"
 +        } else {
@@ -3676,11 +4290,11 @@ index 0000000..e748ab3
 +            11.0,
 +            text_x,
 +            ay + 29.0,
-+            fade(th.text_muted, group_alpha * 0.7),
++            color::with_alpha(th.text_muted, 0.7),
 +            &kind,
 +        );
-+        if held {
-+            press_wash(ui, [ax, ay, aw, ah], 20.0);
++        if amount > 0.01 {
++            press_wash(ui, [ax, ay, aw, ah], 20.0, amount);
 +        }
 +        self.targets.push((account_rect, Action::Account));
 +
@@ -3692,33 +4306,25 @@ index 0000000..e748ab3
 +            (w - GROUP_PAD * 2.0).max(0.0),
 +            VERSION_H,
 +        ];
-+        let (version_alpha, _) = reveal(age, 3);
 +        ui.rounded(
 +            version_rect[0],
 +            version_rect[1],
 +            version_rect[2],
 +            version_rect[3],
 +            20.0,
-+            fade(th.surface_bright, version_alpha),
++            th.surface_bright,
 +        );
 +        let icon_rect = [version_rect[0] + 8.0, version_rect[1] + 12.0, 38.0, 38.0];
-+        ui.rounded(
-+            icon_rect[0],
-+            icon_rect[1],
-+            icon_rect[2],
-+            icon_rect[3],
-+            12.0,
-+            fade(th.surface_dim, version_alpha),
-+        );
++        ui.rounded(icon_rect[0], icon_rect[1], 38.0, 38.0, 12.0, th.surface_dim);
 +        ui.icon(
 +            Icon::Monitor,
 +            icon_rect[0] + 9.0,
 +            icon_rect[1] + 9.0,
 +            20.0,
-+            fade(th.accent, version_alpha),
++            th.accent,
 +        );
 +        let play = [
-+            version_rect[0] + version_rect[2] - 8.0 - 40.0,
++            (version_rect[0] + version_rect[2] - 48.0).max(version_rect[0] + 56.0),
 +            version_rect[1] + 11.0,
 +            40.0,
 +            40.0,
@@ -3731,7 +4337,7 @@ index 0000000..e748ab3
 +            14.0,
 +            row_text_x,
 +            version_rect[1] + 12.0,
-+            fade(th.text_primary, version_alpha),
++            th.text_primary,
 +            &name,
 +        );
 +        let summary = ui.fit_text(Face::Regular, 11.0, &self.profile_summary(), row_text_w);
@@ -3740,23 +4346,17 @@ index 0000000..e748ab3
 +            11.0,
 +            row_text_x,
 +            version_rect[1] + 33.0,
-+            fade(th.text_muted, version_alpha * 0.7),
++            color::with_alpha(th.text_muted, 0.7),
 +            &summary,
 +        );
 +        self.targets.push((version_rect, Action::Profile));
 +
-+        let held_play = self.holding(ui, play);
-+        let [px, py, pw, ph] = if held_play { pressed_rect(play) } else { play };
-+        ui.rounded(px, py, pw, ph, 20.0, fade(th.accent, version_alpha));
-+        ui.icon(
-+            Icon::Play,
-+            px + 11.0,
-+            py + 11.0,
-+            18.0,
-+            fade(th.on_accent, version_alpha),
-+        );
-+        if held_play {
-+            press_wash(ui, [px, py, pw, ph], 20.0);
++        let amount = self.press_amount(ui, play);
++        let [px, py, pw, ph] = pressed_rect(play, amount);
++        ui.rounded(px, py, pw, ph, 20.0, th.accent);
++        ui.icon(Icon::Play, px + 11.0, py + 11.0, 18.0, th.on_accent);
++        if amount > 0.01 {
++            press_wash(ui, [px, py, pw, ph], 20.0, amount);
 +        }
 +        self.targets.push((play, Action::Play));
 +    }
@@ -3765,20 +4365,25 @@ index 0000000..e748ab3
 +    /// cue (0.98 and an 8% wash) — ZL2's `IconButton`, which has no resting fill.
 +    fn zl2_icon_button(&mut self, ui: &mut Ui, rect: [f32; 4], icon: Icon, selected: bool) {
 +        let th = crate::ha_launcher::client::ui_theme::active_theme();
-+        let held = self.holding(ui, rect);
-+        let [x, y, w, h] = if held { pressed_rect(rect) } else { rect };
-+        if held {
-+            let r = w.min(h) * 0.5;
-+            ui.rounded(x, y, w, h, r, rgba(255, 255, 255, 20));
++        let amount = self.press_amount(ui, rect);
++        let [x, y, w, h] = pressed_rect(rect, amount);
++        if amount > 0.01 {
++            ui.rounded(
++                x,
++                y,
++                w,
++                h,
++                w.min(h).max(0.0) * 0.5,
++                rgba(255, 255, 255, (20.0 * amount).round() as u8),
++            );
 +        }
-+        let size = TOP_ICON.min(w * 0.6);
-+        let colour = if selected { th.accent } else { th.text_muted };
++        let size = TOP_ICON.min(w.max(0.0) * 0.6);
 +        ui.icon(
 +            icon,
-+            x + (w - size) * 0.5,
-+            y + (h - size) * 0.5,
++            x + (w - size).max(0.0) * 0.5,
++            y + (h - size).max(0.0) * 0.5,
 +            size,
-+            colour,
++            if selected { th.accent } else { th.text_muted },
 +        );
 +    }
 +
@@ -3840,6 +4445,50 @@ index 0000000..e748ab3
 +            custom.to_owned()
 +        }
 +    }
++
++    /// Remembers when the pointer went up, so the control under it can ease its press back out.
++    fn track_pointer(&self) {
++        let was = PRESS_HELD.with(|cell| cell.replace(self.mouse_down));
++        if was && !self.mouse_down {
++            PRESS_RELEASED.with(|cell| cell.set(Some(Instant::now())));
++        }
++    }
++
++    /// How far `rect` is pressed, 0..1: 1 under a held pointer, easing from 1 to 0 over
++    /// [`PRESS_RECOVER`] after the finger lifts, and 0 once it has. Only the control under the
++    /// release point animates — a press that ends elsewhere leaves nothing to recover.
++    fn press_amount(&self, ui: &Ui, rect: [f32; 4]) -> f32 {
++        let inside = self.pointer_in(ui, rect);
++        if self.mouse_down {
++            return if inside { 1.0 } else { 0.0 };
++        }
++        if !inside {
++            return 0.0;
++        }
++        let Some(at) = PRESS_RELEASED.with(|cell| cell.get()) else {
++            return 0.0;
++        };
++        let p = (Instant::now().saturating_duration_since(at).as_secs_f32() / PRESS_RECOVER)
++            .clamp(0.0, 1.0);
++        if p >= 1.0 {
++            0.0
++        } else {
++            1.0 - ease_out_fluent(p)
++        }
++    }
++
++    /// Whether the pointer is over `rect`. `self.cursor` is in window pixels and the drawing API
++    /// in dp (`Launcher::activate` converts the same way).
++    fn pointer_in(&self, ui: &Ui, rect: [f32; 4]) -> bool {
++        let density = ui.density.max(0.001);
++        let (px, py) = (
++            self.cursor.0 as f32 / density,
++            self.cursor.1 as f32 / density,
++        );
++        let [x, y, w, h] = rect;
++        (x..x + w.max(0.0)).contains(&px) && (y..y + h.max(0.0)).contains(&py)
++    }
++
 +    /// ZL2's dialog over the whole screen (`w` and `h` in dp): a scrim, then a 28 dp card (360 dp
 +    /// at most) that grows from 92% into place while it fades in, as `AppDialog` and
 +    /// `SimpleAlertDialog` do. The title is 20 dp, the body 12.5 dp wrapped to the card, and the
@@ -3957,31 +4606,17 @@ index 0000000..e748ab3
 +            }
 +        }
 +    }
-+
-+    /// Whether the pointer is over `rect`. `self.cursor` is in window pixels and the drawing API
-+    /// in dp (`Launcher::activate` converts the same way).
-+    fn pointer_in(&self, ui: &Ui, rect: [f32; 4]) -> bool {
-+        let density = ui.density.max(0.001);
-+        let (px, py) = (
-+            self.cursor.0 as f32 / density,
-+            self.cursor.1 as f32 / density,
-+        );
-+        let [x, y, w, h] = rect;
-+        (x..x + w.max(0.0)).contains(&px) && (y..y + h.max(0.0)).contains(&py)
-+    }
-+
-+    /// Whether the pointer is held down over `rect`.
-+    fn holding(&self, ui: &Ui, rect: [f32; 4]) -> bool {
-+        self.mouse_down && self.pointer_in(ui, rect)
-+    }
 +}
 +
 +/// ZL2 presses a button by scaling it to 98% (`ScalingActionButton`): this drawing API has no
-+/// transform, so the same cue is the rectangle pulled 1% in on every side. Only the drawing
-+/// shrinks — the hit target stays the full rect, so a finger on the edge never loses the control.
-+fn pressed_rect([x, y, w, h]: [f32; 4]) -> [f32; 4] {
-+    let (w, h) = (w.max(0.0), h.max(0.0));
-+    let (dx, dy) = (w * 0.01, h * 0.01);
++/// transform, so the same cue is the rectangle pulled in proportionally. Only the drawing shrinks
++/// — the hit target stays the full rect, so a finger on the edge never loses the control.
++fn pressed_rect([x, y, w, h]: [f32; 4], amount: f32) -> [f32; 4] {
++    let w = w.max(0.0);
++    let h = h.max(0.0);
++    let scale = 0.98 + 0.02 * (1.0 - amount.clamp(0.0, 1.0));
++    let dx = w * (1.0 - scale) * 0.5;
++    let dy = h * (1.0 - scale) * 0.5;
 +    [
 +        x + dx,
 +        y + dy,
@@ -3990,15 +4625,19 @@ index 0000000..e748ab3
 +    ]
 +}
 +
-+/// The white 8% a held control takes over its fill.
-+fn press_wash(ui: &mut Ui, rect: [f32; 4], radius: f32) {
++/// The white 8% a held control takes over its fill, faded out with the press.
++fn press_wash(ui: &mut Ui, rect: [f32; 4], radius: f32, amount: f32) {
++    let alpha = (20.0 * amount.clamp(0.0, 1.0)).round() as u8;
++    if alpha == 0 {
++        return;
++    }
 +    ui.rounded(
 +        rect[0],
 +        rect[1],
 +        rect[2].max(0.0),
 +        rect[3].max(0.0),
-+        radius,
-+        rgba(255, 255, 255, 20),
++        radius.max(0.0),
++        rgba(255, 255, 255, alpha),
 +    );
 +}
 +
@@ -4303,10 +4942,10 @@ index 0000000..e8035a3
 +}
 diff --git a/crates/horizon-client/src/ha_launcher/zl2_graphics.rs b/crates/horizon-client/src/ha_launcher/zl2_graphics.rs
 new file mode 100644
-index 0000000..bd5293a
+index 0000000..2206097
 --- /dev/null
 +++ b/crates/horizon-client/src/ha_launcher/zl2_graphics.rs
-@@ -0,0 +1,1469 @@
+@@ -0,0 +1,1522 @@
 +//! The ZL2 shell's "Graphics & Frame Generation" page: a simple, full-screen page over the
 +//! launcher that writes the game's own `horizon-graphics.txt` (frame generation, resolution
 +//! scale, anti-aliasing) and `options.txt` (the frame rate cap).
@@ -4578,7 +5217,7 @@ index 0000000..bd5293a
 +        }
 +
 +        let dir = self.catalog.config.game_home(&self.home);
-+        let g = Graphics::load(&dir);
++        let g = cached_graphics(&dir, Instant::now());
 +        if !self.catalog.config.gfx_page {
 +            self.catalog.config.gfx_page = true;
 +            let _ = self.catalog.config.save(&self.home);
@@ -4598,7 +5237,7 @@ index 0000000..bd5293a
 +            state.last_draw = Some(now);
 +        });
 +
-+        let options = Settings::load(&dir.join("options.txt"));
++        let options = cached_options(&dir, Instant::now());
 +        let cap = FpsCap::from_max_fps(options.max_fps);
 +        let (mut scroll, label) = PAGE.with(|cell| {
 +            let state = cell.borrow();
@@ -4730,6 +5369,8 @@ index 0000000..bd5293a
 +
 +        let dir = self.catalog.config.game_home(&self.home);
 +        let mut g = Graphics::load(&dir);
++        // The page's cached copy is stale the moment this writes: the next frame re-reads.
++        forget_cache();
 +        let before = (g.frame_generation, g.taa, g.fxaa, g.resolution_scale);
 +        let mut graphics_changed = false;
 +
@@ -5775,6 +6416,57 @@ index 0000000..bd5293a
 +        g.taa = false;
 +        assert_eq!(AaMode::from_graphics(&g), AaMode::Off);
 +    }
++}
++
++// ---- The page reads the game's files at most twice a second ----
++//
++// `Graphics::load` and `Settings::load` open and parse a file every call. The page used to call
++// them on every frame (60 a second on a phone): that is why it felt heavy. The values change only
++// when the player changes something, so a short cache is invisible and removes the I/O.
++
++thread_local! {
++    static GFX_CACHE: std::cell::RefCell<Option<(Instant, Graphics)>> =
++        std::cell::RefCell::new(None);
++    static OPT_CACHE: std::cell::RefCell<Option<(Instant, Settings)>> =
++        std::cell::RefCell::new(None);
++}
++
++const CACHE_TTL: Duration = Duration::from_millis(500);
++
++fn cached_graphics(dir: &Path, now: Instant) -> Graphics {
++    GFX_CACHE.with(|cell| {
++        let mut cell = cell.borrow_mut();
++        let fresh = cell
++            .as_ref()
++            .is_some_and(|(at, _)| now.saturating_duration_since(*at) < CACHE_TTL);
++        if !fresh {
++            *cell = Some((now, Graphics::load(dir)));
++        }
++        cell.as_ref()
++            .map(|(_, g)| g.clone())
++            .unwrap_or_else(|| Graphics::load(dir))
++    })
++}
++
++fn cached_options(dir: &Path, now: Instant) -> Settings {
++    OPT_CACHE.with(|cell| {
++        let mut cell = cell.borrow_mut();
++        let fresh = cell
++            .as_ref()
++            .is_some_and(|(at, _)| now.saturating_duration_since(*at) < CACHE_TTL);
++        if !fresh {
++            *cell = Some((now, Settings::load(&dir.join("options.txt"))));
++        }
++        cell.as_ref()
++            .map(|(_, s)| s.clone())
++            .unwrap_or_else(|| Settings::load(&dir.join("options.txt")))
++    })
++}
++
++/// After a change the next frame must read the file again, not the cached copy.
++fn forget_cache() {
++    GFX_CACHE.with(|c| *c.borrow_mut() = None);
++    OPT_CACHE.with(|c| *c.borrow_mut() = None);
 +}
 diff --git a/crates/horizon-client/src/ha_launcher/zl2_ingame.rs b/crates/horizon-client/src/ha_launcher/zl2_ingame.rs
 new file mode 100644
@@ -7418,7 +8110,7 @@ index 0000000..155c26e
 +}
 diff --git a/crates/horizon-client/src/ha_launcher/zl2_renderer.rs b/crates/horizon-client/src/ha_launcher/zl2_renderer.rs
 new file mode 100644
-index 0000000..9009cf6
+index 0000000..a07062b
 --- /dev/null
 +++ b/crates/horizon-client/src/ha_launcher/zl2_renderer.rs
 @@ -0,0 +1,1004 @@
@@ -7521,7 +8213,7 @@ index 0000000..9009cf6
 +];
 +
 +/// Why MobileGlues cannot be picked here. Kept as one sentence for both the row and the status.
-+const MOBILE_GLUES_REASON: &str = "MobileGlues is a GLES-on-Vulkan translation layer; this build has no runtime hook to attach it.";
++const MOBILE_GLUES_REASON: &str = "MobileGlues is a desktop GL to host GLES 3.x translation layer; this build has no runtime hook to attach it.";
 +const NO_DRIVER_REASON: &str =
 +    "No custom Vulkan driver is installed. Import a Turnip/PanVK .adpkg in Files first.";
 +
