@@ -1,5 +1,5 @@
 diff --git a/crates/horizon-client-render/src/gfx.rs b/crates/horizon-client-render/src/gfx.rs
-index 44fd079..7f88fc2 100644
+index 44fd079..8792127 100644
 --- a/crates/horizon-client-render/src/gfx.rs
 +++ b/crates/horizon-client-render/src/gfx.rs
 @@ -411,6 +411,9 @@ mod entity_source;
@@ -105,44 +105,49 @@ index 44fd079..7f88fc2 100644
          if !fg {
              self.frame_gen.stop();
          }
-@@ -12192,6 +12240,23 @@ impl Renderer {
+@@ -12192,6 +12240,14 @@ impl Renderer {
                  self.draw_hand(&mut pass, hand_quads, world_quads + additive_quads);
              }
          }
-+        // A made frame through a post pass (`frame_generation_allow_post`): the picture the
-+        // pack or Horizon's post finished is this frame's world, so the camera it is made
-+        // against is taken once here, before the branch that draws it.
-+        let fg_post_camera = match (&scaled, &fg_frames) {
-+            (Some((_, depth)), Some(_)) if self.frame_gen.allow_post => Some(frame_gen::Camera {
-+                jittered,
-+                view_proj,
-+                depth: depth.clone(),
-+                render_size: self.world_post.size().unwrap_or(size),
-+                jitter: self.world_post.jitter_pixels(),
-+                reproject: self.frame_gen.camera_motion(view_proj, frame.camera),
-+                near: NEAR_PLANE,
-+                far: frame.depth_far,
-+                fov_y: frame.fov_degrees.to_radians(),
-+            }),
-+            _ => None,
-+        };
++        // `frame_generation_allow_post`: the made frames' world exists before the post chain
++        // draws, because the picture it finishes is copied into it (`FrameGen::adopt`). The
++        // loop with `fg_frames` off never allocates it.
++        if fg_frames.is_some() && self.frame_gen.allow_post {
++            let _ = self
++                .frame_gen
++                .world(&self.device, &self.world_post, &self.config);
++        }
          if let Some((color, depth)) = &scaled
              && pack_post
              && let Some((dimension, Some(mut post))) = self.pack_post.take()
-@@ -12327,6 +12392,26 @@ impl Renderer {
+@@ -12327,6 +12383,40 @@ impl Renderer {
                  self.world_post
                      .finish_pack(&mut encoder, &view_target, self.own_timing.as_mut());
              }
 +            // The pack's own post passes are on the picture now: the made frame is made from
 +            // it (`adopt`), and never from a picture with the hand already on it.
-+            if let (Some(camera), Some((_, generated))) = (&fg_post_camera, &fg_frames)
++            if pack_draws_hand && fg_frames.is_some() {
++                self.frame_gen.picture_has_hand();
++            }
++            if let Some((_, generated)) = &fg_frames
 +                && !pack_draws_hand
 +                && self.frame_gen.adopt(&mut encoder, &target_texture)
 +            {
++                let camera = frame_gen::Camera {
++                    jittered,
++                    view_proj,
++                    depth: depth.clone(),
++                    render_size: self.world_post.size().unwrap_or(size),
++                    jitter: self.world_post.jitter_pixels(),
++                    reproject: self.frame_gen.camera_motion(view_proj, frame.camera),
++                    near: NEAR_PLANE,
++                    far: frame.depth_far,
++                    fov_y: frame.fov_degrees.to_radians(),
++                };
 +                fg_made = self.draw_made_frame(
 +                    &mut encoder,
 +                    generated,
-+                    camera,
++                    &camera,
 +                    frame,
 +                    hand_quads,
 +                    made_hand_vertex,
@@ -156,20 +161,34 @@ index 44fd079..7f88fc2 100644
          } else if let Some((color, depth)) = &scaled
              && native_post
              && let Some(native) = &mut self.native
-@@ -12343,6 +12428,26 @@ impl Renderer {
+@@ -12343,6 +12433,40 @@ impl Renderer {
                  history_reset,
                  native.timing.as_mut(),
              );
 +            // Horizon's own post passes are on the picture now: the made frame is made from
 +            // it (`adopt`), and never from a picture with the hand already on it.
-+            if let (Some((_, generated)), Some(camera)) = (&fg_frames, &fg_post_camera)
++            if pack_draws_hand && fg_frames.is_some() {
++                self.frame_gen.picture_has_hand();
++            }
++            if let Some((_, generated)) = &fg_frames
 +                && !pack_draws_hand
 +                && self.frame_gen.adopt(&mut encoder, &target_texture)
 +            {
++                let camera = frame_gen::Camera {
++                    jittered,
++                    view_proj,
++                    depth: depth.clone(),
++                    render_size: self.world_post.size().unwrap_or(size),
++                    jitter: self.world_post.jitter_pixels(),
++                    reproject: self.frame_gen.camera_motion(view_proj, frame.camera),
++                    near: NEAR_PLANE,
++                    far: frame.depth_far,
++                    fov_y: frame.fov_degrees.to_radians(),
++                };
 +                fg_made = self.draw_made_frame(
 +                    &mut encoder,
 +                    generated,
-+                    camera,
++                    &camera,
 +                    frame,
 +                    hand_quads,
 +                    made_hand_vertex,
@@ -183,7 +202,7 @@ index 44fd079..7f88fc2 100644
          } else if let (Some((_, generated)), Some((_, depth))) = (&fg_frames, &scaled) {
              let world = self
                  .frame_gen
-@@ -12788,6 +12893,52 @@ impl Renderer {
+@@ -12788,6 +12912,52 @@ impl Renderer {
      /// What draws over the world, on the real frame and frame generation's made one:
      /// the hand, entity outlines, post effects, screen effects, the debug crosshair and
      /// the HUD. Returns the world icon's readback, taken on the real frame.
@@ -237,7 +256,7 @@ index 44fd079..7f88fc2 100644
          &mut self,
          encoder: &mut wgpu::CommandEncoder,
 diff --git a/crates/horizon-client-render/src/gfx/frame_gen.rs b/crates/horizon-client-render/src/gfx/frame_gen.rs
-index e205068..1917892 100644
+index e205068..9f05bbe 100644
 --- a/crates/horizon-client-render/src/gfx/frame_gen.rs
 +++ b/crates/horizon-client-render/src/gfx/frame_gen.rs
 @@ -6,6 +6,11 @@
@@ -705,7 +724,7 @@ index e205068..1917892 100644
                  reset: true,
              });
          }
-@@ -296,10 +642,101 @@ impl FrameGen {
+@@ -296,10 +642,114 @@ impl FrameGen {
          screen: &wgpu::TextureView,
          generated: &wgpu::TextureView,
          camera: &Camera,
@@ -735,6 +754,19 @@ index e205068..1917892 100644
 +        camera: &Camera,
 +    ) -> bool {
 +        self.make_frame(device, queue, encoder, post, None, generated, camera)
++    }
++
++    /// A picture the made frames cannot come from: the hand is already on it (a shader pack
++    /// that draws its own). Said once, so a device log names it instead of the made frames
++    /// being quietly absent.
++    pub fn picture_has_hand(&mut self) {
++        if !self.adopt_refused {
++            self.adopt_refused = true;
++            log::info!(
++                "Horizon frame generation: this shader pack draws the hand, so its picture \
++                 cannot be a made frame's world"
++            );
++        }
 +    }
 +
 +    /// Copies a finished picture into the world the made frames are made from: a shader
@@ -809,7 +841,7 @@ index e205068..1917892 100644
          let reproject = camera.reproject.unwrap_or(Mat4::IDENTITY);
          let object_motion = self
              .motion
-@@ -393,6 +830,80 @@ impl FrameGen {
+@@ -393,6 +843,80 @@ impl FrameGen {
      }
  }
  
@@ -890,7 +922,7 @@ index e205068..1917892 100644
  /// A frame to draw into, like the swapchain's.
  fn frame(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgpu::Texture {
      device.create_texture(&wgpu::TextureDescriptor {
-@@ -541,6 +1052,240 @@ mod tests {
+@@ -541,6 +1065,273 @@ mod tests {
          }
      }
  
@@ -1016,6 +1048,39 @@ index e205068..1917892 100644
 +        fg.set_frame_cap(60);
 +        fg.frames_are_smooth(base + Duration::from_millis(2000));
 +        assert_ne!(fg.held_off(), Some(HeldOff::Capped));
++    }
++
++    /// A finished picture is the made frames' world only when its size and its format are
++    /// exactly the world's: anything else is refused and the interpolation starts over
++    /// (`adopt`), never copied into a broken picture.
++    #[test]
++    fn a_finished_picture_must_match_the_world() {
++        let world = ([1920, 1080], wgpu::TextureFormat::Bgra8Unorm);
++        let fits = |width: u32, height: u32, format: wgpu::TextureFormat| {
++            adopt_fits(
++                wgpu::Extent3d {
++                    width,
++                    height,
++                    depth_or_array_layers: 1,
++                },
++                format,
++                world.0,
++                world.1,
++            )
++        };
++        assert!(fits(1920, 1080, wgpu::TextureFormat::Bgra8Unorm));
++        assert!(
++            !fits(1280, 720, wgpu::TextureFormat::Bgra8Unorm),
++            "another size"
++        );
++        assert!(
++            !fits(1920, 1080, wgpu::TextureFormat::Rgba8Unorm),
++            "another format"
++        );
++        assert!(
++            !fits(1920, 1080, wgpu::TextureFormat::Bgra8UnormSrgb),
++            "the sRGB view's format is not the texture's"
++        );
 +    }
 +
 +    /// The gate: a post pass (a shader pack's, Horizon's own, or a menu's blur) blocks the
