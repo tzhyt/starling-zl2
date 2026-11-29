@@ -38,6 +38,13 @@ jobs:
           bash tools/ci/rustup_install.sh --profile minimal --component rust-src --target aarch64-linux-android
           cargo install cargo-ndk --version 3.5.4 --locked
       - name: Build the APK
+        env:
+          # One keystore for every build, in the repository: a new key each run made each APK a
+          # different app, so installing an update uninstalled it and the game files went with it.
+          HORIZON_ANDROID_KEYSTORE: ${{ github.workspace }}/debug.keystore
+          HORIZON_ANDROID_KEY_ALIAS: zl2
+          HORIZON_ANDROID_STORE_PASSWORD: android
+          HORIZON_ANDROID_KEY_PASSWORD: android
         run: |
           cd src
           python3 packaging/android/build_apk.py --abi arm64-v8a --preview --profile fast
