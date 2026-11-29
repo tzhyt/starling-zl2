@@ -1,5 +1,5 @@
 diff --git a/crates/horizon-client-render/src/gfx.rs b/crates/horizon-client-render/src/gfx.rs
-index 44fd079..de5b35d 100644
+index 44fd079..e8d1677 100644
 --- a/crates/horizon-client-render/src/gfx.rs
 +++ b/crates/horizon-client-render/src/gfx.rs
 @@ -411,6 +411,9 @@ mod entity_source;
@@ -41,10 +41,17 @@ index 44fd079..de5b35d 100644
      /// Frame generation on or off (FSR 3.1's frame interpolation).
      pub fn set_frame_generation(&mut self, on: bool) {
          if !on {
-@@ -7470,6 +7488,14 @@ impl Renderer {
+@@ -7470,6 +7488,21 @@ impl Renderer {
          }
          self.frame_gen.on = on;
      }
++
++    /// `frame_generation_allow_post`: made frames run through a shader pack's post passes or
++    /// Horizon's own instead of being held back by them (experimental: they can trail the
++    /// post-processed picture).
++    pub fn set_frame_generation_allow_post(&mut self, on: bool) {
++        self.frame_gen.allow_post = on;
++    }
 +
 +    /// The frame rate the limiter paces to, in frames a second (`0` or `260` and up: none).
 +    /// Frame generation follows a low cap down, so a machine capped at 30 a second still
@@ -56,7 +63,7 @@ index 44fd079..de5b35d 100644
      /// `upscale`: output pixels per rendered pixel, for TAA to rebuild (1: native).
      /// `sharpness`: how much TAA's upscaled picture is sharpened, 0..=1.
      pub fn set_world_post(
-@@ -8525,16 +8551,41 @@ impl Renderer {
+@@ -8525,16 +8558,31 @@ impl Renderer {
          // Frame generation: its present thread acquires and presents, this frame draws
          // into frames of its own. Not over menus that blur the frame, a shader pack's
          // own post passes, HDR (or the 16-bit frame it was started with) or the title screen.
@@ -75,41 +82,31 @@ index 44fd079..de5b35d 100644
 +        // to see the frames recover while it holds them off.
 +        let smooth = self.frame_gen.frames_are_smooth(Instant::now());
 +        // The same gate the boolean was, one reason at a time, so the in-game sidebar can say which
-+        // condition is stopping the made frames instead of a log line nobody reads.
-+        let block = if !self.frame_gen.on {
-+            FrameGenBlock::Off
-+        } else if !smooth {
-+            FrameGenBlock::Slow
-+        } else if self.frame_gen.paused {
-+            FrameGenBlock::Paused
-+        } else if self.hdr.is_some() {
-+            FrameGenBlock::Hdr
-+        } else if self.output.frame.format != self.config.format.remove_srgb_suffix() {
-+            FrameGenBlock::Format
-+        } else if frame.title {
-+            FrameGenBlock::Title
-+        } else if frame.menu_blur.is_some() {
-+            FrameGenBlock::MenuBlur
-+        } else if !self.pack_post.as_ref().is_none_or(|p| p.1.is_none()) {
-+            FrameGenBlock::PackPost
-+        } else if !self.native.as_ref().is_none_or(|n| n.post.is_none()) {
-+            FrameGenBlock::NativePost
-+        } else if self.config.present_mode != wgpu::PresentMode::Fifo {
-+            FrameGenBlock::NotFifo
-+        } else if !(self.surface.is_none()
-+            || self.config.usage.contains(wgpu::TextureUsages::COPY_DST))
-+        {
-+            FrameGenBlock::Surface
-+        } else {
-+            FrameGenBlock::Running
-+        };
++        // condition is stopping the made frames instead of a log line nobody reads. A post pass
++        // blocks them only unless `frame_generation_allow_post` lets the made frames run on the
++        // picture it finished (`frame_gen::block`).
++        let block = frame_gen::block(frame_gen::Gate {
++            on: self.frame_gen.on,
++            smooth,
++            paused: self.frame_gen.paused,
++            hdr: self.hdr.is_some(),
++            format: self.output.frame.format == self.config.format.remove_srgb_suffix(),
++            title: frame.title,
++            menu_blur: frame.menu_blur.is_some(),
++            pack_post: !self.pack_post.as_ref().is_none_or(|p| p.1.is_none()),
++            native_post: !self.native.as_ref().is_none_or(|n| n.post.is_none()),
++            fifo: self.config.present_mode == wgpu::PresentMode::Fifo,
++            copy_dst: self.surface.is_none()
++                || self.config.usage.contains(wgpu::TextureUsages::COPY_DST),
++            allow_post: self.frame_gen.allow_post,
++        });
 +        self.frame_gen.block = block;
-+        let fg = block == FrameGenBlock::Running;
++        let fg = block.runs();
          if !fg {
              self.frame_gen.stop();
          }
 diff --git a/crates/horizon-client-render/src/gfx/frame_gen.rs b/crates/horizon-client-render/src/gfx/frame_gen.rs
-index e205068..0e5dffd 100644
+index e205068..ac95653 100644
 --- a/crates/horizon-client-render/src/gfx/frame_gen.rs
 +++ b/crates/horizon-client-render/src/gfx/frame_gen.rs
 @@ -6,6 +6,11 @@
@@ -124,7 +121,7 @@ index e205068..0e5dffd 100644
  
  mod interpolation;
  mod motion;
-@@ -25,6 +30,99 @@ use std::{
+@@ -25,6 +30,201 @@ use std::{
  /// Frames to draw into: a pair being drawn, a pair waiting and a pair being shown.
  const FRAMES: usize = 6;
  
@@ -189,6 +186,10 @@ index e205068..0e5dffd 100644
 +    PackPost,
 +    /// One of Horizon's own post passes.
 +    NativePost,
++    /// Made frames are running, through a picture a shader pack's or Horizon's own post
++    /// passes finished (`frame_generation_allow_post`): experimental, the made frames can
++    /// trail that picture.
++    PostAllowed,
 +    /// Not a Fifo surface: the made frame would drift from the compositor.
 +    NotFifo,
 +    /// The surface cannot be copied into.
@@ -196,6 +197,12 @@ index e205068..0e5dffd 100644
 +}
 +
 +impl Block {
++    /// Whether the made frames may be made: `Running`, or `PostAllowed` with a post pass in
++    /// the way.
++    pub fn runs(self) -> bool {
++        matches!(self, Self::Running | Self::PostAllowed)
++    }
++
 +    /// The short English line the in-game sidebar shows (translated by the i18n table).
 +    pub fn reason(self) -> &'static str {
 +        match self {
@@ -209,9 +216,87 @@ index e205068..0e5dffd 100644
 +            Self::MenuBlur => "a menu is blurring the frame",
 +            Self::PackPost => "a shader pack is drawing post passes",
 +            Self::NativePost => "Horizon's post passes are on",
++            Self::PostAllowed => "made frames running with post passes",
 +            Self::NotFifo => "the surface is not Fifo",
 +            Self::Surface => "the surface cannot be copied into",
 +        }
++    }
++}
++
++/// Everything the gate looks at, so the table of reasons can be tested without a device
++/// (`block`). One field per condition in `gfx::Renderer::draw_frame`.
++#[derive(Clone, Copy, Debug, Default)]
++pub struct Gate {
++    /// The setting is on.
++    pub on: bool,
++    /// The real frames are fast enough (`frames_are_smooth`).
++    pub smooth: bool,
++    /// The present thread failed and the renderer has not taken the surface back.
++    pub paused: bool,
++    /// HDR output is on: a made frame would be made from the wrong frame.
++    pub hdr: bool,
++    /// The frame is the 8-bit one the made frames are made from.
++    pub format: bool,
++    pub title: bool,
++    /// A menu is blurring the frame.
++    pub menu_blur: bool,
++    /// A shader pack draws post passes of its own.
++    pub pack_post: bool,
++    /// One of Horizon's own post passes draws.
++    pub native_post: bool,
++    pub fifo: bool,
++    /// The surface can be copied into.
++    pub copy_dst: bool,
++    /// `frame_generation_allow_post`.
++    pub allow_post: bool,
++}
++
++/// The first reason the made frames are not made, one at a time, in the order the sidebar
++/// shows them. A post pass blocks them only without `frame_generation_allow_post`: with it
++/// they run on the picture the pass finished (`Block::PostAllowed`).
++pub fn block(g: Gate) -> Block {
++    if !g.on {
++        return Block::Off;
++    }
++    if !g.smooth {
++        return Block::Slow;
++    }
++    if g.paused {
++        return Block::Paused;
++    }
++    // The frame's own format and HDR stay hard stops: a made frame from a frame that is not
++    // the 8-bit one is a broken picture, not a trail.
++    if g.hdr {
++        return Block::Hdr;
++    }
++    if !g.format {
++        return Block::Format;
++    }
++    if g.title {
++        return Block::Title;
++    }
++    let post = g.menu_blur || g.pack_post || g.native_post;
++    if !g.allow_post {
++        if g.menu_blur {
++            return Block::MenuBlur;
++        }
++        if g.pack_post {
++            return Block::PackPost;
++        }
++        if g.native_post {
++            return Block::NativePost;
++        }
++    }
++    if !g.fifo {
++        return Block::NotFifo;
++    }
++    if !g.copy_dst {
++        return Block::Surface;
++    }
++    if post {
++        Block::PostAllowed
++    } else {
++        Block::Running
 +    }
 +}
 +
@@ -220,11 +305,25 @@ index e205068..0e5dffd 100644
 +/// of bridging it (a teleport, a dimension change, a spectator's cut).
 +const CUT_DISTANCE: f64 = 64.0;
 +const CUT_ANGLE: f64 = std::f64::consts::FRAC_PI_3;
++/// The same two with a post pass between the camera and the made frame
++/// (`frame_generation_allow_post`): the picture is not the camera's alone any more, so a
++/// smaller jump already leaves the made frame trailing it — 35 degrees and 32 blocks.
++const CUT_DISTANCE_POST: f64 = 32.0;
++const CUT_ANGLE_POST: f64 = 35.0 * std::f64::consts::PI / 180.0;
++
++/// The travel (blocks) and turn (radians) a made frame is not made past, for `allow_post`.
++fn cut_limits(allow_post: bool) -> (f64, f64) {
++    if allow_post {
++        (CUT_DISTANCE_POST, CUT_ANGLE_POST)
++    } else {
++        (CUT_DISTANCE, CUT_ANGLE)
++    }
++}
 +
  /// `HORIZON_FRAMEGEN_DEBUG=generated`: show only made frames (AMD's debug view), so a
  /// screenshot or an offscreen frame is the made one; `motion`: the same, each made frame
  /// showing what moved on its own in blue (its motion vectors in red and green).
-@@ -45,6 +143,8 @@ fn debug() -> Option<&'static str> {
+@@ -45,6 +245,8 @@ fn debug() -> Option<&'static str> {
  
  pub struct FrameGen {
      pub on: bool,
@@ -233,7 +332,7 @@ index e205068..0e5dffd 100644
      /// The present thread failed to show a frame (or died): until the renderer has
      /// acquired a frame itself, the normal path runs and handles the surface.
      pub paused: bool,
-@@ -55,6 +155,23 @@ pub struct FrameGen {
+@@ -55,6 +257,26 @@ pub struct FrameGen {
      interval: Duration,
      /// The last frame's unjittered `view_proj` and camera.
      previous: Option<(DMat4, DVec3)>,
@@ -247,6 +346,9 @@ index e205068..0e5dffd 100644
 +    fps_at: usize,
 +    fps_filled: usize,
 +    frame_started: Option<Instant>,
++    /// `frame_generation_allow_post`: made frames with a post pass in the way. Off, a shader
++    /// pack's post passes (or Horizon's own) hold them back.
++    pub allow_post: bool,
 +    /// The frame rate cap the limiter paces to, in frames a second (`0` or `>= 260`: none):
 +    /// the cutoff follows it down (`cutoffs`).
 +    cap: i32,
@@ -257,7 +359,7 @@ index e205068..0e5dffd 100644
      /// The last frame's hand vertices and the bob and view they were drawn with.
      hand: Vec<crate::mesher::Vertex>,
      hand_view: Mat4,
-@@ -104,12 +221,22 @@ impl FrameGen {
+@@ -104,12 +326,23 @@ impl FrameGen {
      pub fn new() -> Self {
          Self {
              on: false,
@@ -274,13 +376,14 @@ index e205068..0e5dffd 100644
 +            fps_at: 0,
 +            fps_filled: 0,
 +            frame_started: None,
++            allow_post: false,
 +            cap: 0,
 +            held: None,
 +            recovered: None,
              hand: Vec::new(),
              hand_view: Mat4::IDENTITY,
              offscreen_generated: None,
-@@ -129,6 +256,7 @@ impl FrameGen {
+@@ -129,6 +362,7 @@ impl FrameGen {
          (self.real, self.made) = (0, 0);
          self.last = None;
          self.previous = None;
@@ -288,7 +391,7 @@ index e205068..0e5dffd 100644
          self.hand.clear();
          if let Some(motion) = &mut self.motion {
              motion.reset();
-@@ -189,11 +317,104 @@ impl FrameGen {
+@@ -189,11 +423,105 @@ impl FrameGen {
              .track(entities, spans, camera);
      }
  
@@ -389,11 +492,12 @@ index e205068..0e5dffd 100644
          let previous = self.previous.replace((current, camera));
 +        // A jump between the two leaves them unrelated: `generate` then starts over from
 +        // this frame instead of making one between a teleport's two views.
-+        self.cut = previous.is_some_and(|before| camera_jump(before, (current, camera)));
++        self.cut =
++            previous.is_some_and(|before| camera_jump(before, (current, camera), self.allow_post));
          previous.map(|(p, pc)| super::world_post::reprojection(p, pc, current, camera).as_mat4())
      }
  
-@@ -299,7 +520,9 @@ impl FrameGen {
+@@ -299,7 +627,9 @@ impl FrameGen {
      ) -> bool {
          let gpu = self.gpu.as_mut().expect("world() ran this frame");
          post.finish_with(encoder, screen, &gpu.world_group, None);
@@ -404,7 +508,7 @@ index e205068..0e5dffd 100644
          let reproject = camera.reproject.unwrap_or(Mat4::IDENTITY);
          let object_motion = self
              .motion
-@@ -393,6 +616,67 @@ impl FrameGen {
+@@ -393,6 +723,69 @@ impl FrameGen {
      }
  }
  
@@ -451,28 +555,30 @@ index e205068..0e5dffd 100644
 +/// Whether the camera turned more than `CUT_ANGLE` between two frames (their unjittered
 +/// `view_proj`s, as `camera_motion` keeps them): a made frame between them would spin the
 +/// picture instead of bridging it. The camera's roll counts: a rolled up is a turned one.
-+fn camera_cut(previous: DMat4, now: DMat4) -> bool {
++fn camera_cut(previous: DMat4, now: DMat4, allow_post: bool) -> bool {
 +    let (Some((previous_forward, previous_up)), Some((forward, up))) =
 +        (facing(previous), facing(now))
 +    else {
 +        return true;
 +    };
 +    let turn = |a: DVec3, b: DVec3| a.dot(b).clamp(-1.0, 1.0).acos();
-+    turn(previous_forward, forward).max(turn(previous_up, up)) > CUT_ANGLE
++    let (_, angle) = cut_limits(allow_post);
++    turn(previous_forward, forward).max(turn(previous_up, up)) > angle
 +}
 +
 +/// Whether the camera jumped between two frames: `camera_cut`'s turn, or a travel past
 +/// `CUT_DISTANCE` blocks. The travel is not in `view_proj`, which is camera-relative
 +/// (`world_post::reprojection` adds the two cameras' offset itself) — a teleport to
 +/// another dimension leaves the matrix as it was — so it comes from the cameras' places.
-+fn camera_jump(previous: (DMat4, DVec3), now: (DMat4, DVec3)) -> bool {
-+    (previous.1 - now.1).length() > CUT_DISTANCE || camera_cut(previous.0, now.0)
++fn camera_jump(previous: (DMat4, DVec3), now: (DMat4, DVec3), allow_post: bool) -> bool {
++    let (distance, _) = cut_limits(allow_post);
++    (previous.1 - now.1).length() > distance || camera_cut(previous.0, now.0, allow_post)
 +}
 +
  /// A frame to draw into, like the swapchain's.
  fn frame(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgpu::Texture {
      device.create_texture(&wgpu::TextureDescriptor {
-@@ -541,6 +825,116 @@ mod tests {
+@@ -541,6 +934,240 @@ mod tests {
          }
      }
  
@@ -490,15 +596,27 @@ index e205068..0e5dffd 100644
 +    #[test]
 +    fn a_turning_camera_ends_the_made_frames() {
 +        let level = view(0.0, 0.0, 0.0);
-+        assert!(!camera_cut(level, level), "the same frame");
-+        assert!(!camera_cut(level, view(0.5, 0.0, 0.0)), "a 29-degree turn");
-+        assert!(!camera_cut(level, view(1.0, 0.0, 0.0)), "a 57-degree turn");
-+        assert!(camera_cut(level, view(1.2, 0.0, 0.0)), "a 69-degree turn");
++        assert!(!camera_cut(level, level, false), "the same frame");
 +        assert!(
-+            camera_cut(level, view(0.0, 1.2, 0.0)),
++            !camera_cut(level, view(0.5, 0.0, 0.0), false),
++            "a 29-degree turn"
++        );
++        assert!(
++            !camera_cut(level, view(1.0, 0.0, 0.0), false),
++            "a 57-degree turn"
++        );
++        assert!(
++            camera_cut(level, view(1.2, 0.0, 0.0), false),
++            "a 69-degree turn"
++        );
++        assert!(
++            camera_cut(level, view(0.0, 1.2, 0.0), false),
 +            "a 69-degree look up"
 +        );
-+        assert!(camera_cut(level, view(0.0, 0.0, 1.2)), "a 69-degree roll");
++        assert!(
++            camera_cut(level, view(0.0, 0.0, 1.2), false),
++            "a 69-degree roll"
++        );
 +    }
 +
 +    /// A camera that jumped — a teleport, a dimension change — ends them too: the travel is
@@ -508,17 +626,19 @@ index e205068..0e5dffd 100644
 +    fn a_camera_that_jumped_ends_the_made_frames() {
 +        let level = view(0.0, 0.0, 0.0);
 +        let at = |x: f64| (level, DVec3::new(x, 0.0, 0.0));
-+        assert!(!camera_jump(at(0.0), at(63.0)), "63 blocks");
-+        assert!(camera_jump(at(0.0), at(65.0)), "65 blocks");
++        assert!(!camera_jump(at(0.0), at(63.0), false), "63 blocks");
++        assert!(camera_jump(at(0.0), at(65.0), false), "65 blocks");
 +        // Another dimension: a far place, the same facing.
 +        assert!(camera_jump(
 +            at(0.0),
-+            (level, DVec3::new(2000.0, 70.0, -2000.0))
++            (level, DVec3::new(2000.0, 70.0, -2000.0)),
++            false
 +        ));
 +        // The same place, turned: the turn alone cuts it, as `camera_cut` says.
 +        assert!(camera_jump(
 +            (level, DVec3::ZERO),
-+            (view(1.2, 0.0, 0.0), DVec3::ZERO)
++            (view(1.2, 0.0, 0.0), DVec3::ZERO),
++            false
 +        ));
 +    }
 +
@@ -584,6 +704,116 @@ index e205068..0e5dffd 100644
 +        fg.set_frame_cap(60);
 +        fg.frames_are_smooth(base + Duration::from_millis(2000));
 +        assert_ne!(fg.held_off(), Some(HeldOff::Capped));
++    }
++
++    /// The gate: a post pass (a shader pack's, Horizon's own, or a menu's blur) blocks the
++    /// made frames only without `frame_generation_allow_post`; HDR and the frame's format
++    /// block them either way, and the first reason in the list is the one reported.
++    #[test]
++    fn the_gate_follows_allow_post() {
++        // Everything else fine: no post pass, made frames run.
++        let plain = Gate {
++            on: true,
++            smooth: true,
++            hdr: false,
++            format: true,
++            fifo: true,
++            copy_dst: true,
++            ..Gate::default()
++        };
++        assert_eq!(block(plain), Block::Running);
++        // Eight combinations of the three post conditions, without and with the setting.
++        for (bit, expect_blocked) in [
++            (0, false),
++            (1, true),
++            (2, true),
++            (3, true),
++            (4, true),
++            (5, true),
++            (6, true),
++            (7, true),
++        ] {
++            let g = Gate {
++                menu_blur: bit & 1 != 0,
++                pack_post: bit & 2 != 0,
++                native_post: bit & 4 != 0,
++                ..plain
++            };
++            let blocked = !block(g).runs();
++            assert_eq!(blocked, expect_blocked, "post combination {bit}");
++            let allowed = Gate {
++                allow_post: true,
++                ..g
++            };
++            assert!(
++                block(allowed).runs(),
++                "post combination {bit} with the setting"
++            );
++            assert_eq!(
++                block(allowed) == Block::PostAllowed,
++                bit != 0,
++                "post combination {bit} names the pass"
++            );
++        }
++        // HDR and another format still stop them with the setting on.
++        assert_eq!(
++            block(Gate {
++                hdr: true,
++                allow_post: true,
++                ..plain
++            }),
++            Block::Hdr
++        );
++        assert_eq!(
++            block(Gate {
++                format: false,
++                allow_post: true,
++                ..plain
++            }),
++            Block::Format
++        );
++        // And the setting never hides the reasons that are not post passes.
++        assert_eq!(
++            block(Gate {
++                on: false,
++                allow_post: true,
++                ..plain
++            }),
++            Block::Off
++        );
++        assert_eq!(
++            block(Gate {
++                smooth: false,
++                allow_post: true,
++                ..plain
++            }),
++            Block::Slow
++        );
++        assert_eq!(
++            block(Gate {
++                fifo: false,
++                pack_post: true,
++                allow_post: true,
++                ..plain
++            }),
++            Block::NotFifo
++        );
++    }
++
++    /// With a post pass in the way the camera may turn and travel less between made frames
++    /// (35 degrees, 32 blocks): a turn that is fine without the setting ends them with it.
++    #[test]
++    fn a_post_pass_tightens_the_camera_cut() {
++        let level = view(0.0, 0.0, 0.0);
++        let turned = view(0.7, 0.0, 0.0); // 40 degrees
++        assert!(!camera_cut(level, turned, false));
++        assert!(camera_cut(level, turned, true));
++        let at = |x: f64| (level, DVec3::new(x, 0.0, 0.0));
++        assert!(!camera_jump(at(0.0), at(40.0), false));
++        assert!(camera_jump(at(0.0), at(40.0), true));
++        // Under both limits with the setting on: still bridged.
++        assert!(!camera_cut(level, view(0.5, 0.0, 0.0), true)); // 29 degrees
++        assert!(!camera_jump(at(0.0), at(30.0), true));
 +    }
 +
      /// A swing lands halfway; a hand still on screen while the camera turns stays still;
@@ -685,10 +915,29 @@ index 205c5d4..e02dac9 100644
 +    }
  }
 diff --git a/crates/horizon-client-render/src/graphics.rs b/crates/horizon-client-render/src/graphics.rs
-index 481f873..310002a 100644
+index 481f873..f0e940b 100644
 --- a/crates/horizon-client-render/src/graphics.rs
 +++ b/crates/horizon-client-render/src/graphics.rs
-@@ -1152,7 +1152,13 @@ fn bool_text(v: bool) -> &'static str {
+@@ -978,6 +978,10 @@ pub struct Graphics {
+     pub screenshot_quality: u32,
+     /// Frame generation (Horizon setting), off by default.
+     pub frame_generation: FrameGeneration,
++    /// Frame generation with a shader pack's post passes, or Horizon's own, in the way
++    /// (experimental): the made frames then come from the picture ahead of them and can trail
++    /// it. Off by default: `false` keeps the made frames off while a post pass draws.
++    pub frame_generation_allow_post: bool,
+     /// HDR output (HDR10, or scRGB), where the display path offers it.
+     pub hdr: HdrMode,
+     /// HDR paper white (where SDR white sits), in nits; 0 is Auto: the desktop's SDR
+@@ -1121,6 +1125,7 @@ impl Default for Graphics {
+             upscaling_sharpness: 85,
+             screenshot_quality: 1,
+             frame_generation: FrameGeneration::Off,
++            frame_generation_allow_post: false,
+             hdr: HdrMode::Off,
+             hdr_paper_white: 0,
+             hdr_peak: 0,
+@@ -1152,7 +1157,13 @@ fn bool_text(v: bool) -> &'static str {
      if v { "true" } else { "false" }
  }
  impl Graphics {
@@ -703,7 +952,7 @@ index 481f873..310002a 100644
          let mut g: Self = fs::read_to_string(dir.join(FILE))
              .map(|t| Self::parse(&t))
              .unwrap_or_default();
-@@ -1164,6 +1170,11 @@ impl Graphics {
+@@ -1164,6 +1175,11 @@ impl Graphics {
                  Vec::new()
              }
          };
@@ -715,6 +964,41 @@ index 481f873..310002a 100644
          let marker = dir.join(HDR_MARKER);
          if let Ok(text) = fs::read_to_string(&marker)
              && fs::remove_file(&marker).is_ok()
+@@ -1327,6 +1343,9 @@ impl Graphics {
+                         .unwrap_or(1)
+                 }
+                 "frameGeneration" => g.frame_generation = FrameGeneration::parse(value),
++                "frameGenerationAllowPost" => {
++                    g.frame_generation_allow_post = flag(g.frame_generation_allow_post)
++                }
+                 "hdr" => g.hdr = HdrMode::parse(value, g.hdr),
+                 "hdrLighting" => g.hdr_lighting = flag(g.hdr_lighting),
+                 "hdrPaperWhite" => g.hdr_paper_white = nits_setting(number(g.hdr_paper_white)),
+@@ -1376,7 +1395,7 @@ impl Graphics {
+     }
+     pub fn serialize(&self) -> String {
+         let mut text = format!(
+-            "preset:{}\nlodDistance:{}\nfarDetail:{}\ncaveCulling:{}\nentityCulling:{}\nentityCullingPrecheck:{}\nparticleCulling:{}\nleafCulling:{}\nopaqueIce:{}\nblockEntityCacheShulkerBoxes:{}\nblockEntityCacheSigns:{}\nblockEntityCacheDecoratedPots:{}\nblockEntityCacheBells:{}\nblockEntityCacheChests:{}\nblockEntityCacheBanners:{}\nblockEntityCacheCopperGolemStatues:{}\nchunkUpdates:{}\nuploadBudgetKiB:{}\ntextureBudgetMiB:{}\nsky:{}\nfog:{}\nweather:{}\nanimatedTextures:{}\nditherCutoutMips:{}\npresentMode:{}\nframePacing:{}\nworkers:{}\noverlay:{}\nresolutionScale:{}\ndynamicResolution:{}\ntargetFps:{}\nfxaa:{}\ntaa:{}\nupscaling:{}\nupscalingSharpness:{}\nscreenshotQuality:{}\nframeGeneration:{}\nhdr:{}\nhdrPaperWhite:{}\nhdrPeak:{}\nhdrBlackLevel:{}\nhdrUiNits:{}\nhdrLighting:{}\nbatteryMode:{}\nshadowCache:{}\ngraphicsApi:{}\npickedShaderPack:{}\nshadersProfile:{}\nbatchTranslucent:{}\nhdrSmoothGradients:{}\ngpuCulling:{}\nparallelTick:{}\nrayTracing:{}\n",
++            "preset:{}\nlodDistance:{}\nfarDetail:{}\ncaveCulling:{}\nentityCulling:{}\nentityCullingPrecheck:{}\nparticleCulling:{}\nleafCulling:{}\nopaqueIce:{}\nblockEntityCacheShulkerBoxes:{}\nblockEntityCacheSigns:{}\nblockEntityCacheDecoratedPots:{}\nblockEntityCacheBells:{}\nblockEntityCacheChests:{}\nblockEntityCacheBanners:{}\nblockEntityCacheCopperGolemStatues:{}\nchunkUpdates:{}\nuploadBudgetKiB:{}\ntextureBudgetMiB:{}\nsky:{}\nfog:{}\nweather:{}\nanimatedTextures:{}\nditherCutoutMips:{}\npresentMode:{}\nframePacing:{}\nworkers:{}\noverlay:{}\nresolutionScale:{}\ndynamicResolution:{}\ntargetFps:{}\nfxaa:{}\ntaa:{}\nupscaling:{}\nupscalingSharpness:{}\nscreenshotQuality:{}\nframeGeneration:{}\nframeGenerationAllowPost:{}\nhdr:{}\nhdrPaperWhite:{}\nhdrPeak:{}\nhdrBlackLevel:{}\nhdrUiNits:{}\nhdrLighting:{}\nbatteryMode:{}\nshadowCache:{}\ngraphicsApi:{}\npickedShaderPack:{}\nshadersProfile:{}\nbatchTranslucent:{}\nhdrSmoothGradients:{}\ngpuCulling:{}\nparallelTick:{}\nrayTracing:{}\n",
+             self.preset.name(),
+             self.lod_distance,
+             self.far_detail.name(),
+@@ -1422,6 +1441,7 @@ impl Graphics {
+             self.upscaling_sharpness,
+             self.screenshot_quality,
+             self.frame_generation.name(),
++            bool_text(self.frame_generation_allow_post),
+             self.hdr.key(),
+             self.hdr_paper_white,
+             self.hdr_peak,
+@@ -1891,6 +1911,7 @@ mod tests {
+             upscaling_sharpness: 40,
+             screenshot_quality: 4,
+             frame_generation: FrameGeneration::Fsr31,
++            frame_generation_allow_post: true,
+             hdr: HdrMode::On,
+             hdr_paper_white: 240,
+             hdr_peak: 1400,
 diff --git a/crates/horizon-client-render/src/hud.rs b/crates/horizon-client-render/src/hud.rs
 index e67abc4..2a1de9e 100644
 --- a/crates/horizon-client-render/src/hud.rs
@@ -799,16 +1083,18 @@ index c1947c7..4e02128 100644
  
      fn interface_insets(&self, batch: &HudBatch) -> [f32; 4] {
 diff --git a/crates/horizon-client/src/game/interface/options.rs b/crates/horizon-client/src/game/interface/options.rs
-index 2b3a74b..8f33968 100644
+index 2b3a74b..9c07694 100644
 --- a/crates/horizon-client/src/game/interface/options.rs
 +++ b/crates/horizon-client/src/game/interface/options.rs
-@@ -822,6 +822,9 @@ impl Game<'_> {
+@@ -822,6 +822,11 @@ impl Game<'_> {
              r.set_frame_generation(
                  s.horizon.frame_generation != horizon_client::graphics::FrameGeneration::Off,
              );
 +            // Frame generation holds its made frames back below a fraction of this cap, so a
 +            // player who caps at 30 still gets them (`FrameGen::frames_are_smooth`).
 +            r.set_frame_cap(s.max_fps);
++            // Experimental: made frames through a shader pack's post passes, or Horizon's own.
++            r.set_frame_generation_allow_post(s.horizon.frame_generation_allow_post);
              r.set_hdr_lighting(s.horizon.hdr_lighting);
              // Where it is offered (`Renderer::gpu_culling_offer`); unchanged, it does nothing.
              // Auto has it on while its measurements say so (`GpuCullingAuto`), and starts over
@@ -1081,7 +1367,7 @@ index 8b4f811..c8a1a60 100644
      }
      fn exiting(&mut self, _events: &ActiveEventLoop) {}
 diff --git a/crates/horizon-client/src/ha_launcher/launcher_pages.rs b/crates/horizon-client/src/ha_launcher/launcher_pages.rs
-index 40ab831..2f85740 100644
+index 40ab831..cf99e09 100644
 --- a/crates/horizon-client/src/ha_launcher/launcher_pages.rs
 +++ b/crates/horizon-client/src/ha_launcher/launcher_pages.rs
 @@ -14,6 +14,12 @@ use winit::{
@@ -1106,7 +1392,7 @@ index 40ab831..2f85740 100644
      ShaderSource(crate::ha_launcher::shader_catalog::Origin),
      ModSource(crate::ha_launcher::shader_catalog::Origin),
      Field(&'static str),
-@@ -390,6 +398,17 @@ pub(super) enum Action {
+@@ -390,6 +398,19 @@ pub(super) enum Action {
      SelectGradStartSwatch(u32),
      SelectGradEndSwatch(u32),
      ResetTheme,
@@ -1116,6 +1402,8 @@ index 40ab831..2f85740 100644
 +    ToggleFrameGeneration,
 +    /// Cycle the one-tap performance preset (balanced → power saver → max FPS).
 +    CyclePerfPreset,
++    /// `frameGenerationAllowPost`: made frames also under a shader pack's post passes.
++    ToggleFgAllowPost,
 +    /// Open or close the Graphics & Frame Generation page.
 +    OpenGfxPage,
 +    CloseGfxPage,
@@ -1124,7 +1412,7 @@ index 40ab831..2f85740 100644
      // Intro & Installed / File Manager actions
      SkipIntro,
      SetInstalledSubTab(crate::ha_launcher::catalog::InstalledSubTab),
-@@ -445,6 +464,10 @@ pub(super) fn button_rounded(
+@@ -445,6 +466,10 @@ pub(super) fn button_rounded(
      accent: bool,
      radius: f32,
  ) {
@@ -1135,7 +1423,7 @@ index 40ab831..2f85740 100644
      let [x, y, w, h] = rect;
      ui.rounded(
          x,
-@@ -510,6 +533,89 @@ pub(super) fn button_rounded(
+@@ -510,6 +535,89 @@ pub(super) fn button_rounded(
      }
  }
  
@@ -1225,7 +1513,7 @@ index 40ab831..2f85740 100644
  fn toggle(
      ui: &mut Ui,
      targets: &mut Vec<([f32; 4], Action)>,
-@@ -517,6 +623,10 @@ fn toggle(
+@@ -517,6 +625,10 @@ fn toggle(
      on: bool,
      action: Action,
  ) {
@@ -1236,7 +1524,7 @@ index 40ab831..2f85740 100644
      let [x, y, w, h] = rect;
      ui.text(
          Face::Medium,
-@@ -549,6 +659,189 @@ fn toggle(
+@@ -549,6 +661,189 @@ fn toggle(
      }
  }
  
@@ -1426,7 +1714,7 @@ index 40ab831..2f85740 100644
  #[allow(clippy::too_many_arguments)]
  fn draw_setting_card(
      ui: &mut Ui,
-@@ -561,19 +854,54 @@ fn draw_setting_card(
+@@ -561,19 +856,54 @@ fn draw_setting_card(
      title: &str,
      subtitle: &str,
      right_control: SettingControl<'_>,
@@ -1486,7 +1774,7 @@ index 40ab831..2f85740 100644
              my3_accent(),
              &fitted_title,
          );
-@@ -582,7 +910,7 @@ fn draw_setting_card(
+@@ -582,7 +912,7 @@ fn draw_setting_card(
              Face::Regular,
              11.5,
              x + 56.0,
@@ -1495,7 +1783,7 @@ index 40ab831..2f85740 100644
              my3_muted(),
              &fitted_sub,
          );
-@@ -607,59 +935,77 @@ fn draw_setting_card(
+@@ -607,59 +937,77 @@ fn draw_setting_card(
              | SettingControl::Button(_, _, true)
              | SettingControl::TextField { active: true, .. }
      );
@@ -1603,7 +1891,7 @@ index 40ab831..2f85740 100644
              list_targets.push((rect, action));
              button(ui, targets, rect, label, action, accent);
          }
-@@ -673,7 +1019,7 @@ fn draw_setting_card(
+@@ -673,7 +1021,7 @@ fn draw_setting_card(
              let bw = 186.0f32.min(w * 0.46);
              let fh = if label.is_empty() { 36.0 } else { 42.0 };
              let rect = ui.text_field(
@@ -1612,7 +1900,7 @@ index 40ab831..2f85740 100644
                  y + (h - fh) * 0.5,
                  bw,
                  fh,
-@@ -688,7 +1034,7 @@ fn draw_setting_card(
+@@ -688,7 +1036,7 @@ fn draw_setting_card(
              }
          }
          SettingControl::Stepper(value_label, minus_action, plus_action) => {
@@ -1621,7 +1909,7 @@ index 40ab831..2f85740 100644
              let plus_rect = [right_x - 36.0, y + (h - 36.0) * 0.5, 36.0, 36.0];
              let val_w = 88.0;
              let val_x = plus_rect[0] - val_w - 6.0;
-@@ -724,7 +1070,7 @@ fn draw_setting_card(
+@@ -724,7 +1072,7 @@ fn draw_setting_card(
              minus_action,
              plus_action,
          } => {
@@ -1630,7 +1918,7 @@ index 40ab831..2f85740 100644
              let plus_rect = [right_x - 34.0, y + (h - 34.0) * 0.5, 34.0, 34.0];
              let track_w = 112.0f32.min((w * 0.26).max(76.0));
              let track_x = plus_rect[0] - track_w - 6.0;
-@@ -818,7 +1164,12 @@ fn icon_action_button(
+@@ -818,7 +1166,12 @@ fn icon_action_button(
      action: Action,
  ) {
      let [x, y, w, h] = rect;
@@ -1644,7 +1932,7 @@ index 40ab831..2f85740 100644
      let icon_size = 18.0;
      ui.icon(
          icon,
-@@ -1093,7 +1444,19 @@ impl Launcher {
+@@ -1093,7 +1446,19 @@ impl Launcher {
              self.renderer = Some(r);
              return Ok(());
          };
@@ -1665,7 +1953,7 @@ index 40ab831..2f85740 100644
          self.renderer = Some(r);
          self.gui = Some(gui);
          result
-@@ -1144,172 +1507,191 @@ impl Launcher {
+@@ -1144,172 +1509,191 @@ impl Launcher {
              None
          };
          let (w, h) = (ui.w, ui.h);
@@ -2005,7 +2293,7 @@ index 40ab831..2f85740 100644
              .catalog
              .downloading
              .as_ref()
-@@ -1432,6 +1814,8 @@ impl Launcher {
+@@ -1432,6 +1816,8 @@ impl Launcher {
                      Action::PauseInstall,
                      Action::CancelInstall,
                  );
@@ -2014,7 +2302,7 @@ index 40ab831..2f85740 100644
              } else {
                  let card_y = 66.0 + slide_y;
                  let card_h = (h - 178.0).clamp(220.0, 280.0);
-@@ -1530,20 +1914,43 @@ impl Launcher {
+@@ -1530,20 +1916,43 @@ impl Launcher {
              self.catalog.scroll = self.catalog.scroll.min(self.wardrobe.view[2]);
          } else if page.is_catalog() {
              let header_y = 62.0 + slide_y;
@@ -2072,7 +2360,7 @@ index 40ab831..2f85740 100644
              if matches!(page, Page::Shaders | Page::Mods) {
                  use crate::ha_launcher::shader_catalog::Origin;
                  let seg_w = 100.0;
-@@ -1572,44 +1979,173 @@ impl Launcher {
+@@ -1572,44 +1981,173 @@ impl Launcher {
  
              // Search bar + Search button + Open folder / Import file pills
              let search_y = 98.0 + slide_y;
@@ -2272,7 +2560,7 @@ index 40ab831..2f85740 100644
              button(
                  &mut ui,
                  &mut self.targets,
-@@ -1658,7 +2194,7 @@ impl Launcher {
+@@ -1658,7 +2196,7 @@ impl Launcher {
              } else {
                  Vec::new()
              };
@@ -2281,7 +2569,7 @@ index 40ab831..2f85740 100644
                  .catalog
                  .results
                  .iter()
-@@ -1671,9 +2207,44 @@ impl Launcher {
+@@ -1671,9 +2209,44 @@ impl Launcher {
                              .any(|(id, _, _)| *id == p.id))
                  })
                  .collect();
@@ -2328,7 +2616,7 @@ index 40ab831..2f85740 100644
              let bottom = h - 46.0;
              self.catalog.scroll = self
                  .catalog
-@@ -1693,141 +2264,291 @@ impl Launcher {
+@@ -1693,141 +2266,291 @@ impl Launcher {
                  (bottom - top).max(1.0),
              ]));
  
@@ -2674,7 +2962,7 @@ index 40ab831..2f85740 100644
                  let rich_summary = if crate::ha_launcher::catalog::native_unsupported(p) {
                      "Native .hnmod temporarily unsupported on Android; built-in mods are available."
                  } else {
-@@ -1836,20 +2557,20 @@ impl Launcher {
+@@ -1836,20 +2559,20 @@ impl Launcher {
                          .get(&p.id)
                          .map_or(p.summary.as_str(), String::as_str)
                  };
@@ -2702,7 +2990,7 @@ index 40ab831..2f85740 100644
                      my3_muted(),
                      &summary,
                  );
-@@ -1865,20 +2586,51 @@ impl Launcher {
+@@ -1865,20 +2588,51 @@ impl Launcher {
                          p.source.label()
                      )
                  };
@@ -2760,7 +3048,7 @@ index 40ab831..2f85740 100644
                      ui.rounded(
                          btn_rect[0],
                          btn_rect[1],
-@@ -1918,23 +2670,30 @@ impl Launcher {
+@@ -1918,23 +2672,30 @@ impl Launcher {
              }
  
              ui.set_clip(None);
@@ -2808,7 +3096,7 @@ index 40ab831..2f85740 100644
          } else if page == Page::Installed {
              self.draw_installed(&mut ui, content_x, content_w, h, compact, slide_y);
          } else {
-@@ -1983,18 +2742,28 @@ impl Launcher {
+@@ -1983,18 +2744,28 @@ impl Launcher {
          if self.login.visible {
              self.list_targets.clear();
              self.list_view = None;
@@ -2849,7 +3137,7 @@ index 40ab831..2f85740 100644
          }
          if let Some([top, bottom, maximum]) = self.list_view
              && maximum > 0.0
-@@ -2177,6 +2946,41 @@ impl Launcher {
+@@ -2177,6 +2948,41 @@ impl Launcher {
                  crate::ha_launcher::client::hud::rgba(255, 255, 255, 36),
              );
          }
@@ -2891,7 +3179,7 @@ index 40ab831..2f85740 100644
          crate::ha_launcher::documents::draw_ui(&mut ui);
          if !self.anim.intro_done {
              if self.anim.intro_elapsed >= 1.55 {
-@@ -2212,6 +3016,7 @@ impl Launcher {
+@@ -2212,6 +3018,7 @@ impl Launcher {
          slide_y: f32,
      ) {
          use crate::ha_launcher::catalog::{InstalledFilter, InstalledSubTab};
@@ -2899,7 +3187,7 @@ index 40ab831..2f85740 100644
          use crate::ha_launcher::client::content_files::Kind;
  
          let header_y = 60.0 + slide_y;
-@@ -2417,7 +3222,8 @@ impl Launcher {
+@@ -2417,7 +3224,8 @@ impl Launcher {
                  return;
              }
  
@@ -2909,7 +3197,7 @@ index 40ab831..2f85740 100644
              let total_h = filtered.len() as f32 * row_h;
              let max_scroll = (total_h - (bottom - top)).max(0.0);
              self.catalog.scroll = self.catalog.scroll.clamp(0.0, max_scroll);
-@@ -2432,6 +3238,8 @@ impl Launcher {
+@@ -2432,6 +3240,8 @@ impl Launcher {
              for (row_idx, (orig_idx, item)) in filtered.into_iter().enumerate() {
                  let y = top + row_idx as f32 * row_h - self.catalog.scroll;
                  let card_h = 62.0;
@@ -2918,7 +3206,7 @@ index 40ab831..2f85740 100644
                  let toggle_r = [content_x + content_w - 196.0, y + 12.0, 56.0, 38.0];
                  let export_r = [content_x + content_w - 132.0, y + 14.0, 58.0, 34.0];
                  let delete_r = [content_x + content_w - 68.0, y + 14.0, 58.0, 34.0];
-@@ -2445,13 +3253,13 @@ impl Launcher {
+@@ -2445,13 +3255,13 @@ impl Launcher {
                  if y + card_h < top || y > bottom {
                      continue;
                  }
@@ -2934,7 +3222,7 @@ index 40ab831..2f85740 100644
                      if item.enabled {
                          my3_accent()
                      } else {
-@@ -2459,18 +3267,19 @@ impl Launcher {
+@@ -2459,18 +3269,19 @@ impl Launcher {
                      },
                  );
  
@@ -2960,7 +3248,7 @@ index 40ab831..2f85740 100644
                      if item.enabled {
                          my3_accent_soft()
                      } else {
-@@ -2479,31 +3288,33 @@ impl Launcher {
+@@ -2479,31 +3290,33 @@ impl Launcher {
                  );
                  ui.icon(
                      kind_icon,
@@ -3009,7 +3297,7 @@ index 40ab831..2f85740 100644
                  let max_title_w = (content_w - 280.0 - status_w).max(60.0);
                  let fitted_title = ui.fit_text(Face::SemiBold, 14.5, &item.title, max_title_w);
                  let title_w = ui.text(
-@@ -2549,10 +3360,21 @@ impl Launcher {
+@@ -2549,10 +3362,21 @@ impl Launcher {
                      &item.subtitle,
                  );
  
@@ -3035,7 +3323,7 @@ index 40ab831..2f85740 100644
                  }
                  button(
                      ui,
-@@ -3780,6 +4602,699 @@ impl Launcher {
+@@ -3780,6 +4604,699 @@ impl Launcher {
          );
      }
  
@@ -3735,7 +4023,7 @@ index 40ab831..2f85740 100644
      /// Revamped Settings tab matching `45062.jpg` with 2-column MY3 category cards
      /// and dedicated sub-pages for Video, Launcher, Controls, Experimental, and Diagnostics.
      #[allow(clippy::too_many_arguments)]
-@@ -3793,11 +5308,18 @@ impl Launcher {
+@@ -3793,11 +5310,18 @@ impl Launcher {
          slide_y: f32,
          ime_top_dp: Option<f32>,
      ) {
@@ -3757,7 +4045,7 @@ index 40ab831..2f85740 100644
                  content_x,
                  62.0 + slide_y,
                  my3_text(),
-@@ -3846,7 +5368,9 @@ impl Launcher {
+@@ -3846,7 +5370,9 @@ impl Launcher {
              let grid_top = 98.0 + slide_y;
              let gap_x = 14.0;
              let gap_y = 12.0;
@@ -3768,7 +4056,7 @@ index 40ab831..2f85740 100644
              let card_w = if cols == 2 {
                  (content_w - gap_x) * 0.5
              } else {
-@@ -3861,35 +5385,60 @@ impl Launcher {
+@@ -3861,35 +5387,60 @@ impl Launcher {
                  let cy = grid_top + row as f32 * (card_h + gap_y);
                  let rect = [cx, cy, card_w, card_h];
  
@@ -3847,7 +4135,7 @@ index 40ab831..2f85740 100644
                      text_x,
                      text_block_y,
                      my3_text(),
-@@ -3897,9 +5446,9 @@ impl Launcher {
+@@ -3897,9 +5448,9 @@ impl Launcher {
                  );
                  ui.text(
                      Face::Regular,
@@ -3859,7 +4147,7 @@ index 40ab831..2f85740 100644
                      my3_muted(),
                      &fitted_sub,
                  );
-@@ -3911,46 +5460,97 @@ impl Launcher {
+@@ -3911,46 +5462,97 @@ impl Launcher {
          }
  
          // Sub-category Header Bar with hierarchical Back button
@@ -3988,7 +4276,7 @@ index 40ab831..2f85740 100644
  
          match cat {
              SettingsCategory::Video => {
-@@ -3983,8 +5583,23 @@ impl Launcher {
+@@ -3983,8 +5585,23 @@ impl Launcher {
                      _ => "Fancy ›",
                  };
                  let game_anim_off = c.disable_game_animations || touch_cfg.disable_game_animations;
@@ -4012,10 +4300,21 @@ index 40ab831..2f85740 100644
                      (
                          "DISPLAY, RESOLUTION & RENDERER PIPELINE",
                          "Hardware GPU backend, 3D resolution scale, refresh rate & display geometry",
-@@ -3995,13 +5610,18 @@ impl Launcher {
+@@ -3995,13 +5612,29 @@ impl Launcher {
                          "Hardware GPU driver pipeline used when launching Minecraft",
                          SettingControl::Button(&renderer_str, Action::Renderer, true),
                      ),
++                    (
++                        "Frame generation with shader packs",
++                        "Experimental: made frames also while a shader pack draws its own post passes. Off unless you need it",
++                        SettingControl::Toggle(
++                            crate::ha_launcher::client::graphics::Graphics::read(
++                                &self.catalog.config.game_home(&self.home),
++                            )
++                            .frame_generation_allow_post,
++                            Action::ToggleFgAllowPost,
++                        ),
++                    ),
 +                    (
 +                        "Renderers & drivers",
 +                        "Pick Vulkan, the compatibility path, OpenGL ES or an installed custom Vulkan driver",
@@ -4032,7 +4331,7 @@ index 40ab831..2f85740 100644
                                  hint: "25 - 200%",
                                  active: true,
                                  action: Action::Field("render_scale"),
-@@ -4030,6 +5650,11 @@ impl Launcher {
+@@ -4030,6 +5663,11 @@ impl Launcher {
                          "Chunk visibility, simulation radius, FOV, framerate & animation controls",
                          SettingControl::SectionHeader("Minecraft Video", Icon::Shaders),
                      ),
@@ -4044,7 +4343,7 @@ index 40ab831..2f85740 100644
                      (
                          "Render Distance",
                          "Visible chunk radius (6–8 chunks recommended on Mali-G52 with shaders)",
-@@ -4060,6 +5685,11 @@ impl Launcher {
+@@ -4060,6 +5698,11 @@ impl Launcher {
                              plus_action: Action::FovDelta(5.0),
                          },
                      ),
@@ -4056,7 +4355,7 @@ index 40ab831..2f85740 100644
                      (
                          "Graphics Quality Preset",
                          "Cycle between Fast, Fancy and Fabulous rendering modes",
-@@ -4094,34 +5724,58 @@ impl Launcher {
+@@ -4094,34 +5737,58 @@ impl Launcher {
                  self.list_view = Some([list_top, list_bottom, max_scroll]);
                  let _ = clouds_str;
  
@@ -4086,15 +4385,13 @@ index 40ab831..2f85740 100644
                          ui,
 -                        &mut self.targets,
 -                        &mut self.list_targets,
--                        content_x,
+                         content_x,
 -                        y,
--                        content_w,
+                         content_w,
 -                        card_h,
 -                        title,
 -                        sub,
 -                        ctrl,
-+                        content_x,
-+                        content_w,
 +                        list_top,
 +                        list_bottom,
 +                        0.0,
@@ -4131,7 +4428,7 @@ index 40ab831..2f85740 100644
                  let count = 13;
                  let extra_ime = if ime_top_dp.is_some() { 180.0 } else { 0.0 };
                  let max_scroll =
-@@ -4158,6 +5812,7 @@ impl Launcher {
+@@ -4158,6 +5825,7 @@ impl Launcher {
                      c.server.clone()
                  };
                  let game_anim_off = c.disable_game_animations || touch_cfg.disable_game_animations;
@@ -4139,7 +4436,7 @@ index 40ab831..2f85740 100644
  
                  let rows: [(&str, &str, SettingControl<'_>); 13] = [
                      (
-@@ -4240,33 +5895,68 @@ impl Launcher {
+@@ -4240,33 +5908,68 @@ impl Launcher {
                      ),
                  ];
  
@@ -4221,7 +4518,7 @@ index 40ab831..2f85740 100644
                  use crate::ha_launcher::client::ui_theme::{
                      BackgroundMode, GradientDirection, THEME_ACCENT_SWATCHES,
                      THEME_BG_SWATCHES_DARK, THEME_BG_SWATCHES_LIGHT, ThemeAppearance, ThemePreset,
-@@ -4275,18 +5965,18 @@ impl Launcher {
+@@ -4275,18 +5978,18 @@ impl Launcher {
                  let theme_cfg = self.catalog.config.theme.clone();
                  let resolved = theme_cfg.resolve();
                  let total_h = if theme_cfg.background_mode == BackgroundMode::Gradient {
@@ -4245,7 +4542,7 @@ index 40ab831..2f85740 100644
                          }
                          _ => None,
                      };
-@@ -4309,6 +5999,76 @@ impl Launcher {
+@@ -4309,6 +6012,76 @@ impl Launcher {
                  ]));
                  let mut cy = list_top - self.catalog.scroll;
  
@@ -4322,7 +4619,7 @@ index 40ab831..2f85740 100644
                  // 1. Live Interactive Theme Preview Card (with smooth pulse on change)
                  let pulse = 0.985 + 0.015 * self.anim.theme_pulse;
                  let prev_h = 96.0;
-@@ -4402,7 +6162,50 @@ impl Launcher {
+@@ -4402,7 +6175,50 @@ impl Launcher {
                  cy += prev_h + 14.0;
  
                  // 2. Appearance Mode (Dark Mode vs Light Mode) & Background Mode (Solid vs Gradient)
@@ -4374,7 +4671,7 @@ index 40ab831..2f85740 100644
                      let half = (content_w - 10.0) * 0.5;
                      let quarter = (half - 6.0) * 0.5;
                      for (i, (lbl, mode, active)) in [
-@@ -4699,19 +6502,36 @@ impl Launcher {
+@@ -4699,19 +6515,36 @@ impl Launcher {
                  );
                  cy += 22.0;
                  if cy + 44.0 >= list_top && cy <= list_bottom {
@@ -4421,7 +4718,7 @@ index 40ab831..2f85740 100644
                      }
                  }
                  cy += 44.0;
-@@ -4800,11 +6620,6 @@ impl Launcher {
+@@ -4800,11 +6633,6 @@ impl Launcher {
                  ui.set_clip(None);
              }
              SettingsCategory::Controls => {
@@ -4433,7 +4730,7 @@ index 40ab831..2f85740 100644
                  let style = touch_cfg.control_style;
                  let is_mcpe = style == crate::ha_launcher::client::touch::ControlStyle::Mcpe;
                  let is_goy = style == crate::ha_launcher::client::touch::ControlStyle::GoyControl;
-@@ -4836,6 +6651,9 @@ impl Launcher {
+@@ -4836,6 +6664,9 @@ impl Launcher {
                          "Customize GoyControl buttons, custom keys, toggle, swipe & pass-through"
                      }
                  };
@@ -4443,7 +4740,7 @@ index 40ab831..2f85740 100644
                  let preset_row_title = format!("{} Preset Selector", sys_name);
                  let copy_title = format!("Copy {} Preset ('{}')", sys_name, touch_cfg.preset_name);
                  let copy_btn_label = if self.catalog.editing == Some("profile_name")
-@@ -4911,7 +6729,7 @@ impl Launcher {
+@@ -4911,7 +6742,7 @@ impl Launcher {
                          if self.catalog.editing == Some("profile_name") {
                              SettingControl::TextField {
                                  label: "PRESET NAME",
@@ -4452,7 +4749,7 @@ index 40ab831..2f85740 100644
                                  hint: "Enter preset name",
                                  active: true,
                                  action: Action::Field("profile_name"),
-@@ -4926,7 +6744,7 @@ impl Launcher {
+@@ -4926,7 +6757,7 @@ impl Launcher {
                          if self.catalog.editing == Some("profile_desc") {
                              SettingControl::TextField {
                                  label: "DESCRIPTION",
@@ -4461,7 +4758,7 @@ index 40ab831..2f85740 100644
                                  hint: "Enter preset description",
                                  active: true,
                                  action: Action::Field("profile_desc"),
-@@ -5085,6 +6903,17 @@ impl Launcher {
+@@ -5085,6 +6916,17 @@ impl Launcher {
                      ),
                  ];
  
@@ -4479,7 +4776,7 @@ index 40ab831..2f85740 100644
                  ui.set_clip(Some([
                      content_x - 2.0,
                      list_top,
-@@ -5211,23 +7040,37 @@ impl Launcher {
+@@ -5211,23 +7053,37 @@ impl Launcher {
                      }
                  }
  
@@ -4530,7 +4827,7 @@ index 40ab831..2f85740 100644
                  }
                  ui.set_clip(None);
              }
-@@ -5310,29 +7153,52 @@ impl Launcher {
+@@ -5310,29 +7166,52 @@ impl Launcher {
                      ),
                  ];
  
@@ -4596,7 +4893,7 @@ index 40ab831..2f85740 100644
                  }
                  ui.set_clip(None);
              }
-@@ -5388,33 +7254,220 @@ impl Launcher {
+@@ -5388,33 +7267,220 @@ impl Launcher {
                      ),
                  ];
  
@@ -4831,10 +5128,23 @@ index 40ab831..2f85740 100644
              SettingsCategory::Overview | SettingsCategory::Account => {}
          }
      }
-@@ -5666,6 +7719,52 @@ impl Launcher {
+@@ -5666,6 +7732,65 @@ impl Launcher {
                  }
                  .into();
              }
++            Some(Action::ToggleFgAllowPost) => {
++                let dir = self.catalog.config.game_home(&self.home);
++                let mut g = crate::ha_launcher::client::graphics::Graphics::read(&dir);
++                g.frame_generation_allow_post = !g.frame_generation_allow_post;
++                g.save(&dir);
++                let on = g.frame_generation_allow_post;
++                self.catalog.status = if on {
++                    "Frame generation with shader packs: on (experimental). Camera cuts reset its history sooner."
++                } else {
++                    "Frame generation with shader packs: off."
++                }
++                .into();
++            }
 +            Some(Action::CyclePerfPreset) => {
 +                let c = &mut self.catalog.config;
 +                let (next_battery, next_max) = if c.battery_perf_mode {
@@ -4884,7 +5194,7 @@ index 40ab831..2f85740 100644
              Some(Action::ToggleMaxFpsMode) => {
                  self.catalog.config.max_fps_mode = !self.catalog.config.max_fps_mode;
                  if self.catalog.config.max_fps_mode {
-@@ -6246,6 +8345,10 @@ impl Launcher {
+@@ -6246,6 +8371,10 @@ impl Launcher {
                  self.catalog.offset = 0;
                  self.catalog.search(&self.home);
              }
@@ -4895,7 +5205,7 @@ index 40ab831..2f85740 100644
              Some(Action::FinishNameEdit) => {
                  if self.catalog.editing == Some("name") {
                      self.refresh_wardrobe_account();
-@@ -6603,6 +8706,14 @@ impl Launcher {
+@@ -6603,6 +8732,14 @@ impl Launcher {
                  self.catalog.config.save(&self.home)?;
                  self.catalog.status = "Theme reset to Horizon default (Obsidian Violet).".into();
              }
@@ -4910,7 +5220,7 @@ index 40ab831..2f85740 100644
              Some(Action::SkipIntro) => {
                  self.anim.intro_done = true;
              }
-@@ -7220,3 +9331,52 @@ fn wrap_text_lines(ui: &Ui, face: Face, size: f32, text: &str, max_w: f32) -> Ve
+@@ -7220,3 +9357,52 @@ fn wrap_text_lines(ui: &Ui, face: Face, size: f32, text: &str, max_w: f32) -> Ve
      }
      lines
  }
@@ -7323,10 +7633,10 @@ index 0000000..7c45e0b
 +}
 diff --git a/crates/horizon-client/src/ha_launcher/zl2_graphics.rs b/crates/horizon-client/src/ha_launcher/zl2_graphics.rs
 new file mode 100644
-index 0000000..d626ead
+index 0000000..8abab7d
 --- /dev/null
 +++ b/crates/horizon-client/src/ha_launcher/zl2_graphics.rs
-@@ -0,0 +1,1522 @@
+@@ -0,0 +1,1527 @@
 +//! The ZL2 shell's "Graphics & Frame Generation" page: a simple, full-screen page over the
 +//! launcher that writes the game's own `horizon-graphics.txt` (frame generation, resolution
 +//! scale, anti-aliasing) and `options.txt` (the frame rate cap).
@@ -7377,6 +7687,8 @@ index 0000000..d626ead
 +    SetAa(AaMode),
 +    /// The frame rate cap, written into `options.txt` (`maxFps`).
 +    SetFpsCap(FpsCap),
++    /// `frameGenerationAllowPost`: made frames also with a shader pack's post passes (experimental).
++    ToggleAllowPost,
 +    /// Leave the page.
 +    Close,
 +}
@@ -7773,6 +8085,9 @@ index 0000000..d626ead
 +                } else {
 +                    FrameGeneration::Off
 +                };
++            }
++            GfxAction::ToggleAllowPost => {
++                g.frame_generation_allow_post = !g.frame_generation_allow_post;
 +            }
 +            GfxAction::ScaleStep(delta) => {
 +                let next = (i64::from(g.resolution_scale) + i64::from(delta))
