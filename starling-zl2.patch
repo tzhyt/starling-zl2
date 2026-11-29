@@ -1,5 +1,5 @@
 diff --git a/crates/horizon-client-render/src/gfx.rs b/crates/horizon-client-render/src/gfx.rs
-index 44fd079..8792127 100644
+index 44fd079..a0d04a5 100644
 --- a/crates/horizon-client-render/src/gfx.rs
 +++ b/crates/horizon-client-render/src/gfx.rs
 @@ -411,6 +411,9 @@ mod entity_source;
@@ -22,7 +22,7 @@ index 44fd079..8792127 100644
          self.surface = None;
          *self
              .spare_surface
-@@ -7463,6 +7469,18 @@ impl Renderer {
+@@ -7463,12 +7469,42 @@ impl Renderer {
      pub fn frame_generation_share(&self) -> Option<f32> {
          self.frame_gen.made_share
      }
@@ -41,16 +41,19 @@ index 44fd079..8792127 100644
      /// Frame generation on or off (FSR 3.1's frame interpolation).
      pub fn set_frame_generation(&mut self, on: bool) {
          if !on {
-@@ -7470,6 +7488,21 @@ impl Renderer {
+             self.frame_gen.stop();
          }
          self.frame_gen.on = on;
-     }
++        self.frame_gen.clear_adopt_refusal();
++    }
 +
 +    /// `frame_generation_allow_post`: made frames run through a shader pack's post passes or
 +    /// Horizon's own instead of being held back by them (experimental: they can trail the
 +    /// post-processed picture).
 +    pub fn set_frame_generation_allow_post(&mut self, on: bool) {
 +        self.frame_gen.allow_post = on;
++        // The setting applied again is the one moment a refused picture is tried again.
++        self.frame_gen.clear_adopt_refusal();
 +    }
 +
 +    /// The frame rate the limiter paces to, in frames a second (`0` or `260` and up: none).
@@ -59,11 +62,10 @@ index 44fd079..8792127 100644
 +    /// applied with the rest of the graphics settings.
 +    pub fn set_frame_cap(&mut self, fps: u32) {
 +        self.frame_gen.set_frame_cap(fps);
-+    }
+     }
      /// `upscale`: output pixels per rendered pixel, for TAA to rebuild (1: native).
      /// `sharpness`: how much TAA's upscaled picture is sharpened, 0..=1.
-     pub fn set_world_post(
-@@ -8525,16 +8558,31 @@ impl Renderer {
+@@ -8525,16 +8561,33 @@ impl Renderer {
          // Frame generation: its present thread acquires and presents, this frame draws
          // into frames of its own. Not over menus that blur the frame, a shader pack's
          // own post passes, HDR (or the 16-bit frame it was started with) or the title screen.
@@ -98,14 +100,16 @@ index 44fd079..8792127 100644
 +            fifo: self.config.present_mode == wgpu::PresentMode::Fifo,
 +            copy_dst: self.surface.is_none()
 +                || self.config.usage.contains(wgpu::TextureUsages::COPY_DST),
-+            allow_post: self.frame_gen.allow_post,
++            // A picture that could not be adopted parks the post-pass path (one log line)
++            // instead of being retried every frame.
++            allow_post: self.frame_gen.allow_post && !self.frame_gen.adopt_gave_up(),
 +        });
 +        self.frame_gen.block = block;
 +        let fg = block.runs();
          if !fg {
              self.frame_gen.stop();
          }
-@@ -12192,6 +12240,14 @@ impl Renderer {
+@@ -12192,6 +12245,14 @@ impl Renderer {
                  self.draw_hand(&mut pass, hand_quads, world_quads + additive_quads);
              }
          }
@@ -120,7 +124,7 @@ index 44fd079..8792127 100644
          if let Some((color, depth)) = &scaled
              && pack_post
              && let Some((dimension, Some(mut post))) = self.pack_post.take()
-@@ -12327,6 +12383,40 @@ impl Renderer {
+@@ -12327,6 +12388,40 @@ impl Renderer {
                  self.world_post
                      .finish_pack(&mut encoder, &view_target, self.own_timing.as_mut());
              }
@@ -161,7 +165,7 @@ index 44fd079..8792127 100644
          } else if let Some((color, depth)) = &scaled
              && native_post
              && let Some(native) = &mut self.native
-@@ -12343,6 +12433,40 @@ impl Renderer {
+@@ -12343,6 +12438,40 @@ impl Renderer {
                  history_reset,
                  native.timing.as_mut(),
              );
@@ -202,7 +206,7 @@ index 44fd079..8792127 100644
          } else if let (Some((_, generated)), Some((_, depth))) = (&fg_frames, &scaled) {
              let world = self
                  .frame_gen
-@@ -12788,6 +12912,52 @@ impl Renderer {
+@@ -12788,6 +12917,54 @@ impl Renderer {
      /// What draws over the world, on the real frame and frame generation's made one:
      /// the hand, entity outlines, post effects, screen effects, the debug crosshair and
      /// the HUD. Returns the world icon's readback, taken on the real frame.
@@ -224,6 +228,8 @@ index 44fd079..8792127 100644
 +        pack_draws_hand: bool,
 +        hand_view_proj: Mat4,
 +    ) -> bool {
++        // The made frame is drawn through the same view as the real one (`made_view_format`
++        // in `FrameGen`): one encoding for both, so its brightness matches the real frames'.
 +        let generated_view = generated.create_view(&wgpu::TextureViewDescriptor {
 +            format: Some(self.config.format.remove_srgb_suffix()),
 +            ..Default::default()
@@ -256,7 +262,7 @@ index 44fd079..8792127 100644
          &mut self,
          encoder: &mut wgpu::CommandEncoder,
 diff --git a/crates/horizon-client-render/src/gfx/frame_gen.rs b/crates/horizon-client-render/src/gfx/frame_gen.rs
-index e205068..9f05bbe 100644
+index e205068..1bcc187 100644
 --- a/crates/horizon-client-render/src/gfx/frame_gen.rs
 +++ b/crates/horizon-client-render/src/gfx/frame_gen.rs
 @@ -6,6 +6,11 @@
@@ -482,7 +488,7 @@ index e205068..9f05bbe 100644
      /// The present thread failed to show a frame (or died): until the renderer has
      /// acquired a frame itself, the normal path runs and handles the surface.
      pub paused: bool,
-@@ -55,6 +257,30 @@ pub struct FrameGen {
+@@ -55,6 +257,32 @@ pub struct FrameGen {
      interval: Duration,
      /// The last frame's unjittered `view_proj` and camera.
      previous: Option<(DMat4, DVec3)>,
@@ -503,6 +509,8 @@ index e205068..9f05bbe 100644
 +    /// test reads the log instead of guessing.
 +    adopted: bool,
 +    adopt_refused: bool,
++    /// The frame's format and the views the made frames read and write through, logged once.
++    views_logged: bool,
 +    /// The frame rate cap the limiter paces to, in frames a second (`0` or `>= 260`: none):
 +    /// the cutoff follows it down (`cutoffs`).
 +    cap: i32,
@@ -513,7 +521,7 @@ index e205068..9f05bbe 100644
      /// The last frame's hand vertices and the bob and view they were drawn with.
      hand: Vec<crate::mesher::Vertex>,
      hand_view: Mat4,
-@@ -79,6 +305,10 @@ struct Gpu {
+@@ -79,6 +307,10 @@ struct Gpu {
      /// This frame's world at the screen's size, and bindings that copy it or the
      /// interpolation's output (`Post::finish_with`).
      world: wgpu::TextureView,
@@ -524,7 +532,7 @@ index e205068..9f05bbe 100644
      world_group: wgpu::BindGroup,
      output_group: wgpu::BindGroup,
      /// The next interpolation has no previous frame.
-@@ -104,12 +334,25 @@ impl FrameGen {
+@@ -104,12 +336,26 @@ impl FrameGen {
      pub fn new() -> Self {
          Self {
              on: false,
@@ -544,13 +552,14 @@ index e205068..9f05bbe 100644
 +            allow_post: false,
 +            adopted: false,
 +            adopt_refused: false,
++            views_logged: false,
 +            cap: 0,
 +            held: None,
 +            recovered: None,
              hand: Vec::new(),
              hand_view: Mat4::IDENTITY,
              offscreen_generated: None,
-@@ -129,6 +372,7 @@ impl FrameGen {
+@@ -129,6 +375,7 @@ impl FrameGen {
          (self.real, self.made) = (0, 0);
          self.last = None;
          self.previous = None;
@@ -558,7 +567,7 @@ index e205068..9f05bbe 100644
          self.hand.clear();
          if let Some(motion) = &mut self.motion {
              motion.reset();
-@@ -189,11 +433,105 @@ impl FrameGen {
+@@ -189,11 +436,105 @@ impl FrameGen {
              .track(entities, spans, camera);
      }
  
@@ -664,7 +673,7 @@ index e205068..9f05bbe 100644
          previous.map(|(p, pc)| super::world_post::reprojection(p, pc, current, camera).as_mat4())
      }
  
-@@ -250,25 +588,31 @@ impl FrameGen {
+@@ -250,25 +591,40 @@ impl FrameGen {
      ) -> wgpu::TextureView {
          let size = [config.width, config.height];
          if self.gpu.as_ref().is_none_or(|g| g.size != size) {
@@ -712,10 +721,19 @@ index e205068..9f05bbe 100644
 +                format: Some(config.format.remove_srgb_suffix()),
 +                ..Default::default()
 +            });
++            if !self.views_logged {
++                self.views_logged = true;
++                log::info!(
++                    "Horizon frame generation: frame {:?}; made frames read and write through \
++                     {:?}, the frame's own encoding, as the real frames do",
++                    config.format,
++                    made_view_format(config.format)
++                );
++            }
              let interpolation = interpolation::Interpolation::new(device, size);
              self.gpu = Some(Gpu {
                  size,
-@@ -277,6 +621,8 @@ impl FrameGen {
+@@ -277,6 +633,8 @@ impl FrameGen {
                  output_group: post.bind(device, interpolation.output()),
                  interpolation,
                  world,
@@ -724,7 +742,7 @@ index e205068..9f05bbe 100644
                  reset: true,
              });
          }
-@@ -296,10 +642,114 @@ impl FrameGen {
+@@ -296,10 +654,129 @@ impl FrameGen {
          screen: &wgpu::TextureView,
          generated: &wgpu::TextureView,
          camera: &Camera,
@@ -754,6 +772,18 @@ index e205068..9f05bbe 100644
 +        camera: &Camera,
 +    ) -> bool {
 +        self.make_frame(device, queue, encoder, post, None, generated, camera)
++    }
++
++    /// `adopt` refused this session's pictures: the gate stops letting post passes through
++    /// (`Block::PackPost`/`NativePost` again) instead of retrying every frame. Cleared when
++    /// the setting is applied again (`Renderer::set_frame_generation_allow_post`).
++    pub fn adopt_gave_up(&self) -> bool {
++        self.adopt_refused
++    }
++
++    /// Tries a refused picture again (the setting was applied again).
++    pub fn clear_adopt_refusal(&mut self) {
++        self.adopt_refused = false;
 +    }
 +
 +    /// A picture the made frames cannot come from: the hand is already on it (a shader pack
@@ -832,6 +862,9 @@ index e205068..9f05bbe 100644
          let gpu = self.gpu.as_mut().expect("world() ran this frame");
 -        post.finish_with(encoder, screen, &gpu.world_group, None);
 -        let reset = gpu.reset || camera.reproject.is_none();
++        // The made frames read the same texture the real ones are shown from, through the
++        // same view (`made_view_format`): one encoding for both, so no brightness step.
++        let color = &gpu.world;
 +        if let Some(screen) = screen {
 +            post.finish_with(encoder, screen, &gpu.world_group, None);
 +        }
@@ -841,7 +874,23 @@ index e205068..9f05bbe 100644
          let reproject = camera.reproject.unwrap_or(Mat4::IDENTITY);
          let object_motion = self
              .motion
-@@ -393,6 +843,80 @@ impl FrameGen {
+@@ -315,13 +792,13 @@ impl FrameGen {
+                 camera.view_proj,
+                 reproject * camera.view_proj,
+             );
+-        gpu.flow.dispatch(device, queue, encoder, &gpu.world, reset);
++        gpu.flow.dispatch(device, queue, encoder, color, reset);
+         gpu.interpolation.dispatch(
+             device,
+             queue,
+             encoder,
+             &interpolation::Inputs {
+-                color: &gpu.world,
++                color,
+                 depth: &camera.depth,
+                 render_size: camera.render_size,
+                 jitter: camera.jitter,
+@@ -393,6 +870,93 @@ impl FrameGen {
      }
  }
  
@@ -864,6 +913,19 @@ index e205068..9f05bbe 100644
 +    let floor = (rate * 0.8).max(MIN_FLOOR).min(MIN_FPS);
 +    let resume = (floor + 8.0).min(rate - 1.0).max(floor + 1.0);
 +    (floor, resume)
++}
++
++/// The view a made frame's picture is read through and written through: the frame's own
++/// format, so an sRGB frame is converted to linear light while it is interpolated and
++/// encoded again by the made frame's own target. The same format for one that is not sRGB,
++/// where there is nothing to convert.
++fn made_view_format(format: wgpu::TextureFormat) -> wgpu::TextureFormat {
++    // The frame's own view, which is the plain one: the made frame is written by the same
++    // `world_post` pipelines as the real frame (`Post::new` builds them for this format), so
++    // both carry the same encoding and the made frame cannot be a stop brighter or darker.
++    // Blending in linear light would need the interpolation to encode its own output — a
++    // shader change, not a view change.
++    format.remove_srgb_suffix()
 +}
 +
 +/// Whether a finished picture can be the world of a made frame: the copy between them needs
@@ -922,7 +984,7 @@ index e205068..9f05bbe 100644
  /// A frame to draw into, like the swapchain's.
  fn frame(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgpu::Texture {
      device.create_texture(&wgpu::TextureDescriptor {
-@@ -541,6 +1065,273 @@ mod tests {
+@@ -541,6 +1105,295 @@ mod tests {
          }
      }
  
@@ -1048,6 +1110,28 @@ index e205068..9f05bbe 100644
 +        fg.set_frame_cap(60);
 +        fg.frames_are_smooth(base + Duration::from_millis(2000));
 +        assert_ne!(fg.held_off(), Some(HeldOff::Capped));
++    }
++
++    /// The made frame reads and writes through the plain view of the frame's format — the
++    /// same one the real frame is drawn through — so both carry one encoding and no made
++    /// frame can be a stop brighter or darker than the real one it follows. (Blending in
++    /// linear light would need the interpolation to encode its own output: a shader change,
++    /// not a view change; converting only the read side would darken every made frame.)
++    #[test]
++    fn a_made_frame_shares_the_real_frames_view() {
++        use wgpu::TextureFormat;
++        assert_eq!(
++            made_view_format(TextureFormat::Bgra8UnormSrgb),
++            TextureFormat::Bgra8Unorm
++        );
++        assert_eq!(
++            made_view_format(TextureFormat::Rgba8Unorm),
++            TextureFormat::Rgba8Unorm
++        );
++        assert_eq!(
++            made_view_format(TextureFormat::Rgba16Float),
++            TextureFormat::Rgba16Float
++        );
 +    }
 +
 +    /// A finished picture is the made frames' world only when its size and its format are
