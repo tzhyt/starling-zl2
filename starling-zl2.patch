@@ -760,7 +760,7 @@ index d57a5bb..293fd6a 100644
              t.location.x as f32 / w.max(1) as f32,
              t.location.y as f32 / h.max(1) as f32,
 diff --git a/crates/horizon-client/src/ha_launcher/catalog.rs b/crates/horizon-client/src/ha_launcher/catalog.rs
-index ab5aa5f..080fbcf 100644
+index ab5aa5f..8a3df3f 100644
 --- a/crates/horizon-client/src/ha_launcher/catalog.rs
 +++ b/crates/horizon-client/src/ha_launcher/catalog.rs
 @@ -135,6 +135,28 @@ pub struct Config {
@@ -864,6 +864,35 @@ index ab5aa5f..080fbcf 100644
          let _ = touch_cfg.save_to(&touch_path);
      }
  }
+@@ -455,9 +528,17 @@ pub enum SettingsCategory {
+     #[default]
+     Overview,
+     Video,
++    /// The game's own options (`options.txt`): distance, FOV, graphics preset, clouds, FPS cap.
++    Game,
+     Launcher,
+     Theme,
+     Controls,
++    /// Controller and input-host choices.
++    Gamepad,
++    /// The bundled JRE: version and re-extract.
++    Java,
++    /// Control presets: copy, rename, export, import.
++    ControlManage,
+     Experimental,
+     Diagnostics,
+     Account,
+@@ -467,6 +548,10 @@ impl SettingsCategory {
+         match self {
+             Self::Overview => "Settings",
+             Self::Video => "Video Settings",
++            Self::Game => "Game Settings",
++            Self::Gamepad => "Gamepad & Input",
++            Self::Java => "Java Runtime",
++            Self::ControlManage => "Control Presets",
+             Self::Launcher => "Launcher Settings",
+             Self::Theme => "Theme Customization",
+             Self::Controls => "Controls & HUD Layout",
 diff --git a/crates/horizon-client/src/ha_launcher/launcher.rs b/crates/horizon-client/src/ha_launcher/launcher.rs
 index 8b4f811..c8a1a60 100644
 --- a/crates/horizon-client/src/ha_launcher/launcher.rs
@@ -949,7 +978,7 @@ index 8b4f811..c8a1a60 100644
      }
      fn exiting(&mut self, _events: &ActiveEventLoop) {}
 diff --git a/crates/horizon-client/src/ha_launcher/launcher_pages.rs b/crates/horizon-client/src/ha_launcher/launcher_pages.rs
-index 40ab831..5473077 100644
+index 40ab831..2f85740 100644
 --- a/crates/horizon-client/src/ha_launcher/launcher_pages.rs
 +++ b/crates/horizon-client/src/ha_launcher/launcher_pages.rs
 @@ -14,6 +14,12 @@ use winit::{
@@ -2903,7 +2932,7 @@ index 40ab831..5473077 100644
                  }
                  button(
                      ui,
-@@ -3780,6 +4602,688 @@ impl Launcher {
+@@ -3780,6 +4602,699 @@ impl Launcher {
          );
      }
  
@@ -2925,10 +2954,10 @@ index 40ab831..5473077 100644
 +        const START: f32 = 8.0;
 +        const ITEM_H: f32 = 64.0;
 +        const ITEM_GAP: f32 = 6.0;
-+        /// The two hairlines: after Video and after Diagnostics, as ZL2 groups its list.
-+        const DIVIDERS: [usize; 2] = [0, 5];
++        /// The three hairlines of ZL2's rail: after Game, Launcher and Presets.
++        const DIVIDERS: [usize; 3] = [1, 4, 6];
 +
-+        let items: [(Icon, &'static str, Action, Option<SettingsCategory>); 7] = [
++        let items: [(Icon, &'static str, Action, Option<SettingsCategory>); 8] = [
 +            (
 +                Icon::Monitor,
 +                "Video",
@@ -2936,16 +2965,10 @@ index 40ab831..5473077 100644
 +                Some(SettingsCategory::Video),
 +            ),
 +            (
-+                Icon::Settings,
-+                "Launcher",
-+                Action::SettingsCat(SettingsCategory::Launcher),
-+                Some(SettingsCategory::Launcher),
-+            ),
-+            (
-+                Icon::Gear,
-+                "Theme",
-+                Action::SettingsCat(SettingsCategory::Theme),
-+                Some(SettingsCategory::Theme),
++                Icon::Play,
++                "Game",
++                Action::SettingsCat(SettingsCategory::Game),
++                Some(SettingsCategory::Game),
 +            ),
 +            (
 +                Icon::Gamepad,
@@ -2954,18 +2977,35 @@ index 40ab831..5473077 100644
 +                Some(SettingsCategory::Controls),
 +            ),
 +            (
-+                Icon::Flask,
-+                "Experimental",
-+                Action::SettingsCat(SettingsCategory::Experimental),
-+                Some(SettingsCategory::Experimental),
++                Icon::Gamepad,
++                "Gamepad",
++                Action::SettingsCat(SettingsCategory::Gamepad),
++                Some(SettingsCategory::Gamepad),
++            ),
++            (
++                Icon::Settings,
++                "Launcher",
++                Action::SettingsCat(SettingsCategory::Launcher),
++                Some(SettingsCategory::Launcher),
 +            ),
 +            (
 +                Icon::Terminal,
-+                "Diagnostics",
-+                Action::SettingsCat(SettingsCategory::Diagnostics),
-+                Some(SettingsCategory::Diagnostics),
++                "Java",
++                Action::SettingsCat(SettingsCategory::Java),
++                Some(SettingsCategory::Java),
 +            ),
-+            (Icon::MicrosoftGrid, "Account", Action::Account, None),
++            (
++                Icon::Mods,
++                "Presets",
++                Action::SettingsCat(SettingsCategory::ControlManage),
++                Some(SettingsCategory::ControlManage),
++            ),
++            (
++                Icon::MicrosoftGrid,
++                "About",
++                Action::Account,
++                Some(SettingsCategory::Account),
++            ),
 +        ];
 +
 +        ui.clipped([x, top, RAIL_W, (bottom - top).max(1.0)], |ui| {
@@ -3592,7 +3632,7 @@ index 40ab831..5473077 100644
      /// Revamped Settings tab matching `45062.jpg` with 2-column MY3 category cards
      /// and dedicated sub-pages for Video, Launcher, Controls, Experimental, and Diagnostics.
      #[allow(clippy::too_many_arguments)]
-@@ -3793,11 +5297,18 @@ impl Launcher {
+@@ -3793,11 +5308,18 @@ impl Launcher {
          slide_y: f32,
          ime_top_dp: Option<f32>,
      ) {
@@ -3614,7 +3654,7 @@ index 40ab831..5473077 100644
                  content_x,
                  62.0 + slide_y,
                  my3_text(),
-@@ -3846,7 +5357,9 @@ impl Launcher {
+@@ -3846,7 +5368,9 @@ impl Launcher {
              let grid_top = 98.0 + slide_y;
              let gap_x = 14.0;
              let gap_y = 12.0;
@@ -3625,7 +3665,7 @@ index 40ab831..5473077 100644
              let card_w = if cols == 2 {
                  (content_w - gap_x) * 0.5
              } else {
-@@ -3861,35 +5374,60 @@ impl Launcher {
+@@ -3861,35 +5385,60 @@ impl Launcher {
                  let cy = grid_top + row as f32 * (card_h + gap_y);
                  let rect = [cx, cy, card_w, card_h];
  
@@ -3704,7 +3744,7 @@ index 40ab831..5473077 100644
                      text_x,
                      text_block_y,
                      my3_text(),
-@@ -3897,9 +5435,9 @@ impl Launcher {
+@@ -3897,9 +5446,9 @@ impl Launcher {
                  );
                  ui.text(
                      Face::Regular,
@@ -3716,7 +3756,7 @@ index 40ab831..5473077 100644
                      my3_muted(),
                      &fitted_sub,
                  );
-@@ -3911,46 +5449,97 @@ impl Launcher {
+@@ -3911,46 +5460,97 @@ impl Launcher {
          }
  
          // Sub-category Header Bar with hierarchical Back button
@@ -3845,7 +3885,7 @@ index 40ab831..5473077 100644
  
          match cat {
              SettingsCategory::Video => {
-@@ -3983,8 +5572,23 @@ impl Launcher {
+@@ -3983,8 +5583,23 @@ impl Launcher {
                      _ => "Fancy ›",
                  };
                  let game_anim_off = c.disable_game_animations || touch_cfg.disable_game_animations;
@@ -3869,7 +3909,7 @@ index 40ab831..5473077 100644
                      (
                          "DISPLAY, RESOLUTION & RENDERER PIPELINE",
                          "Hardware GPU backend, 3D resolution scale, refresh rate & display geometry",
-@@ -3995,13 +5599,18 @@ impl Launcher {
+@@ -3995,13 +5610,18 @@ impl Launcher {
                          "Hardware GPU driver pipeline used when launching Minecraft",
                          SettingControl::Button(&renderer_str, Action::Renderer, true),
                      ),
@@ -3889,7 +3929,7 @@ index 40ab831..5473077 100644
                                  hint: "25 - 200%",
                                  active: true,
                                  action: Action::Field("render_scale"),
-@@ -4030,6 +5639,11 @@ impl Launcher {
+@@ -4030,6 +5650,11 @@ impl Launcher {
                          "Chunk visibility, simulation radius, FOV, framerate & animation controls",
                          SettingControl::SectionHeader("Minecraft Video", Icon::Shaders),
                      ),
@@ -3901,7 +3941,7 @@ index 40ab831..5473077 100644
                      (
                          "Render Distance",
                          "Visible chunk radius (6–8 chunks recommended on Mali-G52 with shaders)",
-@@ -4060,6 +5674,11 @@ impl Launcher {
+@@ -4060,6 +5685,11 @@ impl Launcher {
                              plus_action: Action::FovDelta(5.0),
                          },
                      ),
@@ -3913,7 +3953,7 @@ index 40ab831..5473077 100644
                      (
                          "Graphics Quality Preset",
                          "Cycle between Fast, Fancy and Fabulous rendering modes",
-@@ -4094,34 +5713,58 @@ impl Launcher {
+@@ -4094,34 +5724,58 @@ impl Launcher {
                  self.list_view = Some([list_top, list_bottom, max_scroll]);
                  let _ = clouds_str;
  
@@ -3943,13 +3983,15 @@ index 40ab831..5473077 100644
                          ui,
 -                        &mut self.targets,
 -                        &mut self.list_targets,
-                         content_x,
+-                        content_x,
 -                        y,
-                         content_w,
+-                        content_w,
 -                        card_h,
 -                        title,
 -                        sub,
 -                        ctrl,
++                        content_x,
++                        content_w,
 +                        list_top,
 +                        list_bottom,
 +                        0.0,
@@ -3986,7 +4028,7 @@ index 40ab831..5473077 100644
                  let count = 13;
                  let extra_ime = if ime_top_dp.is_some() { 180.0 } else { 0.0 };
                  let max_scroll =
-@@ -4158,6 +5801,7 @@ impl Launcher {
+@@ -4158,6 +5812,7 @@ impl Launcher {
                      c.server.clone()
                  };
                  let game_anim_off = c.disable_game_animations || touch_cfg.disable_game_animations;
@@ -3994,7 +4036,7 @@ index 40ab831..5473077 100644
  
                  let rows: [(&str, &str, SettingControl<'_>); 13] = [
                      (
-@@ -4240,33 +5884,68 @@ impl Launcher {
+@@ -4240,33 +5895,68 @@ impl Launcher {
                      ),
                  ];
  
@@ -4076,7 +4118,7 @@ index 40ab831..5473077 100644
                  use crate::ha_launcher::client::ui_theme::{
                      BackgroundMode, GradientDirection, THEME_ACCENT_SWATCHES,
                      THEME_BG_SWATCHES_DARK, THEME_BG_SWATCHES_LIGHT, ThemeAppearance, ThemePreset,
-@@ -4275,18 +5954,18 @@ impl Launcher {
+@@ -4275,18 +5965,18 @@ impl Launcher {
                  let theme_cfg = self.catalog.config.theme.clone();
                  let resolved = theme_cfg.resolve();
                  let total_h = if theme_cfg.background_mode == BackgroundMode::Gradient {
@@ -4100,7 +4142,7 @@ index 40ab831..5473077 100644
                          }
                          _ => None,
                      };
-@@ -4309,6 +5988,76 @@ impl Launcher {
+@@ -4309,6 +5999,76 @@ impl Launcher {
                  ]));
                  let mut cy = list_top - self.catalog.scroll;
  
@@ -4177,7 +4219,7 @@ index 40ab831..5473077 100644
                  // 1. Live Interactive Theme Preview Card (with smooth pulse on change)
                  let pulse = 0.985 + 0.015 * self.anim.theme_pulse;
                  let prev_h = 96.0;
-@@ -4402,7 +6151,50 @@ impl Launcher {
+@@ -4402,7 +6162,50 @@ impl Launcher {
                  cy += prev_h + 14.0;
  
                  // 2. Appearance Mode (Dark Mode vs Light Mode) & Background Mode (Solid vs Gradient)
@@ -4229,7 +4271,7 @@ index 40ab831..5473077 100644
                      let half = (content_w - 10.0) * 0.5;
                      let quarter = (half - 6.0) * 0.5;
                      for (i, (lbl, mode, active)) in [
-@@ -4699,19 +6491,36 @@ impl Launcher {
+@@ -4699,19 +6502,36 @@ impl Launcher {
                  );
                  cy += 22.0;
                  if cy + 44.0 >= list_top && cy <= list_bottom {
@@ -4276,7 +4318,7 @@ index 40ab831..5473077 100644
                      }
                  }
                  cy += 44.0;
-@@ -4800,11 +6609,6 @@ impl Launcher {
+@@ -4800,11 +6620,6 @@ impl Launcher {
                  ui.set_clip(None);
              }
              SettingsCategory::Controls => {
@@ -4288,7 +4330,7 @@ index 40ab831..5473077 100644
                  let style = touch_cfg.control_style;
                  let is_mcpe = style == crate::ha_launcher::client::touch::ControlStyle::Mcpe;
                  let is_goy = style == crate::ha_launcher::client::touch::ControlStyle::GoyControl;
-@@ -4836,6 +6640,9 @@ impl Launcher {
+@@ -4836,6 +6651,9 @@ impl Launcher {
                          "Customize GoyControl buttons, custom keys, toggle, swipe & pass-through"
                      }
                  };
@@ -4298,7 +4340,7 @@ index 40ab831..5473077 100644
                  let preset_row_title = format!("{} Preset Selector", sys_name);
                  let copy_title = format!("Copy {} Preset ('{}')", sys_name, touch_cfg.preset_name);
                  let copy_btn_label = if self.catalog.editing == Some("profile_name")
-@@ -4911,7 +6718,7 @@ impl Launcher {
+@@ -4911,7 +6729,7 @@ impl Launcher {
                          if self.catalog.editing == Some("profile_name") {
                              SettingControl::TextField {
                                  label: "PRESET NAME",
@@ -4307,7 +4349,7 @@ index 40ab831..5473077 100644
                                  hint: "Enter preset name",
                                  active: true,
                                  action: Action::Field("profile_name"),
-@@ -4926,7 +6733,7 @@ impl Launcher {
+@@ -4926,7 +6744,7 @@ impl Launcher {
                          if self.catalog.editing == Some("profile_desc") {
                              SettingControl::TextField {
                                  label: "DESCRIPTION",
@@ -4316,7 +4358,7 @@ index 40ab831..5473077 100644
                                  hint: "Enter preset description",
                                  active: true,
                                  action: Action::Field("profile_desc"),
-@@ -5085,6 +6892,17 @@ impl Launcher {
+@@ -5085,6 +6903,17 @@ impl Launcher {
                      ),
                  ];
  
@@ -4334,7 +4376,7 @@ index 40ab831..5473077 100644
                  ui.set_clip(Some([
                      content_x - 2.0,
                      list_top,
-@@ -5211,23 +7029,37 @@ impl Launcher {
+@@ -5211,23 +7040,37 @@ impl Launcher {
                      }
                  }
  
@@ -4385,7 +4427,7 @@ index 40ab831..5473077 100644
                  }
                  ui.set_clip(None);
              }
-@@ -5310,29 +7142,52 @@ impl Launcher {
+@@ -5310,29 +7153,52 @@ impl Launcher {
                      ),
                  ];
  
@@ -4451,7 +4493,7 @@ index 40ab831..5473077 100644
                  }
                  ui.set_clip(None);
              }
-@@ -5388,29 +7243,52 @@ impl Launcher {
+@@ -5388,33 +7254,220 @@ impl Launcher {
                      ),
                  ];
  
@@ -4517,7 +4559,176 @@ index 40ab831..5473077 100644
                  }
                  ui.set_clip(None);
              }
-@@ -5666,6 +7544,52 @@ impl Launcher {
+-            // Not reachable from the category grid yet.
++            // The game's own options, on their own page (ZL2's "game settings").
++            SettingsCategory::Game => {
++                let game_anim_off = self.catalog.config.disable_game_animations
++                    || touch_cfg.disable_game_animations;
++                let rd_str = format!("{} chunks", opts.render_distance);
++                let sd_str = format!("{} chunks", opts.simulation_distance);
++                let fov_str = format!("{:.0}°", opts.fov);
++                let preset_str = format!("{} ›", capitalize(&opts.graphics_preset));
++                let fps_str = if opts.max_fps >= 260 {
++                    "Unlimited ›".to_owned()
++                } else {
++                    format!("{} FPS ›", opts.max_fps)
++                };
++                let clouds_str = match opts.clouds.as_str() {
++                    "false" => "Off ›".to_owned(),
++                    "fast" => "Fast ›".to_owned(),
++                    _ => "Fancy ›".to_owned(),
++                };
++                let rows = vec![
++                    (
++                        "WORLD",
++                        "How much of the world the game keeps around you",
++                        SettingControl::SectionHeader("Minecraft", Icon::Monitor),
++                    ),
++                    (
++                        "Render distance",
++                        "Visible chunk radius",
++                        SettingControl::Stepper(
++                            &rd_str,
++                            Action::RenderDistDelta(-2),
++                            Action::RenderDistDelta(2),
++                        ),
++                    ),
++                    (
++                        "Simulation distance",
++                        "Chunks that tick around you",
++                        SettingControl::Stepper(
++                            &sd_str,
++                            Action::SimDistDelta(-1),
++                            Action::SimDistDelta(1),
++                        ),
++                    ),
++                    (
++                        "Field of view",
++                        "Horizontal camera angle",
++                        SettingControl::Stepper(
++                            &fov_str,
++                            Action::FovDelta(-5.0),
++                            Action::FovDelta(5.0),
++                        ),
++                    ),
++                    (
++                        "GRAPHICS",
++                        "Preset, sky and frame ceiling",
++                        SettingControl::SectionHeader("Graphics", Icon::Shaders),
++                    ),
++                    (
++                        "Graphics preset",
++                        "Fast, Fancy or Fabulous",
++                        SettingControl::Button(&preset_str, Action::CycleGraphicsPreset, false),
++                    ),
++                    (
++                        "Clouds",
++                        "Sky clouds",
++                        SettingControl::Button(&clouds_str, Action::CycleClouds, false),
++                    ),
++                    (
++                        "Max framerate",
++                        "Frame ceiling for gameplay",
++                        SettingControl::Button(&fps_str, Action::CycleMaxFps, false),
++                    ),
++                    (
++                        "Smooth lighting",
++                        "Softer block light",
++                        SettingControl::Toggle(opts.smooth_lighting, Action::ToggleSmoothLighting),
++                    ),
++                    (
++                        "In-game animations",
++                        "Animated textures and view bobbing",
++                        SettingControl::Toggle(!game_anim_off, Action::ToggleGameAnimations),
++                    ),
++                ];
++                self.draw_zl2_settings_rows(
++                    ui,
++                    content_x,
++                    content_w,
++                    list_top,
++                    list_bottom,
++                    0.0,
++                    rows,
++                );
++            }
++            // Input devices live in the game's own controls screen; this page is the way there.
++            SettingsCategory::Gamepad => {
++                let rows = vec![
++                    (
++                        "CONTROLLERS",
++                        "Gamepads are read by the game itself",
++                        SettingControl::SectionHeader("Input", Icon::Gamepad),
++                    ),
++                    (
++                        "Controller & key mapping",
++                        "Bindings, sensitivity and vibration are in the game's Controls screen",
++                        SettingControl::Button(
++                            "Open ›",
++                            Action::SettingsCat(SettingsCategory::Controls),
++                            true,
++                        ),
++                    ),
++                ];
++                self.draw_zl2_settings_rows(
++                    ui,
++                    content_x,
++                    content_w,
++                    list_top,
++                    list_bottom,
++                    0.0,
++                    rows,
++                );
++            }
++            // The bundled runtime: nothing to choose, one line to say so.
++            SettingsCategory::Java => {
++                let rows = vec![(
++                    "Java runtime",
++                    "Bundled with Starling and managed by the launcher; it is only used to prepare the game's files",
++                    SettingControl::SectionHeader("Bundled", Icon::Terminal),
++                )];
++                self.draw_zl2_settings_rows(
++                    ui,
++                    content_x,
++                    content_w,
++                    list_top,
++                    list_bottom,
++                    0.0,
++                    rows,
++                );
++            }
++            // Presets are the controls page's own list: point at it rather than copy it here.
++            SettingsCategory::ControlManage => {
++                let rows = vec![
++                    (
++                        "CONTROL PRESETS",
++                        "Layout presets, copies and JSON export",
++                        SettingControl::SectionHeader("Presets", Icon::Gamepad),
++                    ),
++                    (
++                        "Manage presets",
++                        "Pick, copy, rename, export or import a control layout",
++                        SettingControl::Button(
++                            "Open ›",
++                            Action::SettingsCat(SettingsCategory::Controls),
++                            true,
++                        ),
++                    ),
++                ];
++                self.draw_zl2_settings_rows(
++                    ui,
++                    content_x,
++                    content_w,
++                    list_top,
++                    list_bottom,
++                    0.0,
++                    rows,
++                );
++            }
+             SettingsCategory::Overview | SettingsCategory::Account => {}
+         }
+     }
+@@ -5666,6 +7719,52 @@ impl Launcher {
                  }
                  .into();
              }
@@ -4570,7 +4781,7 @@ index 40ab831..5473077 100644
              Some(Action::ToggleMaxFpsMode) => {
                  self.catalog.config.max_fps_mode = !self.catalog.config.max_fps_mode;
                  if self.catalog.config.max_fps_mode {
-@@ -6246,6 +8170,10 @@ impl Launcher {
+@@ -6246,6 +8345,10 @@ impl Launcher {
                  self.catalog.offset = 0;
                  self.catalog.search(&self.home);
              }
@@ -4581,7 +4792,7 @@ index 40ab831..5473077 100644
              Some(Action::FinishNameEdit) => {
                  if self.catalog.editing == Some("name") {
                      self.refresh_wardrobe_account();
-@@ -6603,6 +8531,14 @@ impl Launcher {
+@@ -6603,6 +8706,14 @@ impl Launcher {
                  self.catalog.config.save(&self.home)?;
                  self.catalog.status = "Theme reset to Horizon default (Obsidian Violet).".into();
              }
@@ -4596,7 +4807,7 @@ index 40ab831..5473077 100644
              Some(Action::SkipIntro) => {
                  self.anim.intro_done = true;
              }
-@@ -7220,3 +9156,52 @@ fn wrap_text_lines(ui: &Ui, face: Face, size: f32, text: &str, max_w: f32) -> Ve
+@@ -7220,3 +9331,52 @@ fn wrap_text_lines(ui: &Ui, face: Face, size: f32, text: &str, max_w: f32) -> Ve
      }
      lines
  }
@@ -4666,10 +4877,10 @@ index 563505c..1473937 100644
  pub(crate) mod browser;
 diff --git a/crates/horizon-client/src/ha_launcher/skin_zl2.rs b/crates/horizon-client/src/ha_launcher/skin_zl2.rs
 new file mode 100644
-index 0000000..11bfc6c
+index 0000000..b3cde6e
 --- /dev/null
 +++ b/crates/horizon-client/src/ha_launcher/skin_zl2.rs
-@@ -0,0 +1,860 @@
+@@ -0,0 +1,864 @@
 +//! The ZL2 shell: ZalithLauncher 2's Material 3 Expressive layout, drawn with this launcher's
 +//! own `Ui` primitives.
 +//!
@@ -4812,6 +5023,10 @@ index 0000000..11bfc6c
 +    match category {
 +        SettingsCategory::Overview => "Settings",
 +        SettingsCategory::Video => "Video",
++        SettingsCategory::Game => "Game",
++        SettingsCategory::Gamepad => "Gamepad",
++        SettingsCategory::Java => "Java",
++        SettingsCategory::ControlManage => "Presets",
 +        SettingsCategory::Launcher => "Launcher",
 +        SettingsCategory::Theme => "Theme",
 +        SettingsCategory::Controls => "Controls",
