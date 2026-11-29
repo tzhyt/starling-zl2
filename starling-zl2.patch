@@ -1,5 +1,5 @@
 diff --git a/crates/horizon-client-render/src/gfx.rs b/crates/horizon-client-render/src/gfx.rs
-index 44fd079..e8d1677 100644
+index 44fd079..7f88fc2 100644
 --- a/crates/horizon-client-render/src/gfx.rs
 +++ b/crates/horizon-client-render/src/gfx.rs
 @@ -411,6 +411,9 @@ mod entity_source;
@@ -105,8 +105,139 @@ index 44fd079..e8d1677 100644
          if !fg {
              self.frame_gen.stop();
          }
+@@ -12192,6 +12240,23 @@ impl Renderer {
+                 self.draw_hand(&mut pass, hand_quads, world_quads + additive_quads);
+             }
+         }
++        // A made frame through a post pass (`frame_generation_allow_post`): the picture the
++        // pack or Horizon's post finished is this frame's world, so the camera it is made
++        // against is taken once here, before the branch that draws it.
++        let fg_post_camera = match (&scaled, &fg_frames) {
++            (Some((_, depth)), Some(_)) if self.frame_gen.allow_post => Some(frame_gen::Camera {
++                jittered,
++                view_proj,
++                depth: depth.clone(),
++                render_size: self.world_post.size().unwrap_or(size),
++                jitter: self.world_post.jitter_pixels(),
++                reproject: self.frame_gen.camera_motion(view_proj, frame.camera),
++                near: NEAR_PLANE,
++                far: frame.depth_far,
++                fov_y: frame.fov_degrees.to_radians(),
++            }),
++            _ => None,
++        };
+         if let Some((color, depth)) = &scaled
+             && pack_post
+             && let Some((dimension, Some(mut post))) = self.pack_post.take()
+@@ -12327,6 +12392,26 @@ impl Renderer {
+                 self.world_post
+                     .finish_pack(&mut encoder, &view_target, self.own_timing.as_mut());
+             }
++            // The pack's own post passes are on the picture now: the made frame is made from
++            // it (`adopt`), and never from a picture with the hand already on it.
++            if let (Some(camera), Some((_, generated))) = (&fg_post_camera, &fg_frames)
++                && !pack_draws_hand
++                && self.frame_gen.adopt(&mut encoder, &target_texture)
++            {
++                fg_made = self.draw_made_frame(
++                    &mut encoder,
++                    generated,
++                    camera,
++                    frame,
++                    hand_quads,
++                    made_hand_vertex,
++                    crosshair,
++                    debug_depth,
++                    debug_top,
++                    pack_draws_hand,
++                    hand_view_proj,
++                );
++            }
+         } else if let Some((color, depth)) = &scaled
+             && native_post
+             && let Some(native) = &mut self.native
+@@ -12343,6 +12428,26 @@ impl Renderer {
+                 history_reset,
+                 native.timing.as_mut(),
+             );
++            // Horizon's own post passes are on the picture now: the made frame is made from
++            // it (`adopt`), and never from a picture with the hand already on it.
++            if let (Some((_, generated)), Some(camera)) = (&fg_frames, &fg_post_camera)
++                && !pack_draws_hand
++                && self.frame_gen.adopt(&mut encoder, &target_texture)
++            {
++                fg_made = self.draw_made_frame(
++                    &mut encoder,
++                    generated,
++                    camera,
++                    frame,
++                    hand_quads,
++                    made_hand_vertex,
++                    crosshair,
++                    debug_depth,
++                    debug_top,
++                    pack_draws_hand,
++                    hand_view_proj,
++                );
++            }
+         } else if let (Some((_, generated)), Some((_, depth))) = (&fg_frames, &scaled) {
+             let world = self
+                 .frame_gen
+@@ -12788,6 +12893,52 @@ impl Renderer {
+     /// What draws over the world, on the real frame and frame generation's made one:
+     /// the hand, entity outlines, post effects, screen effects, the debug crosshair and
+     /// the HUD. Returns the world icon's readback, taken on the real frame.
++    /// The made frame when `FrameGen::adopt` took this frame's picture (a shader pack's post
++    /// passes or Horizon's own finished it): the interpolation between it and the last one,
++    /// then the made frame's own hand and HUD over it.
++    #[allow(clippy::too_many_arguments)]
++    fn draw_made_frame(
++        &mut self,
++        encoder: &mut wgpu::CommandEncoder,
++        generated: &wgpu::Texture,
++        camera: &frame_gen::Camera,
++        frame: &Frame,
++        hand_quads: u32,
++        made_hand_vertex: i32,
++        crosshair: u32,
++        debug_depth: u32,
++        debug_top: u32,
++        pack_draws_hand: bool,
++        hand_view_proj: Mat4,
++    ) -> bool {
++        let generated_view = generated.create_view(&wgpu::TextureViewDescriptor {
++            format: Some(self.config.format.remove_srgb_suffix()),
++            ..Default::default()
++        });
++        let made = self.frame_gen.generate_adopted(
++            &self.device,
++            &self.queue,
++            encoder,
++            &self.world_post,
++            &generated_view,
++            camera,
++        );
++        if made {
++            let overlay = Overlay {
++                hand_quads: hand_quads * u32::from(!pack_draws_hand),
++                first_hand_vertex: made_hand_vertex,
++                crosshair,
++                first_crosshair: debug_depth + debug_top,
++                world_depth: false,
++                real: false,
++                hand_drawn: !pack_draws_hand,
++                hand_view_proj,
++            };
++            self.draw_overlay(encoder, frame, &generated_view, generated, &overlay);
++        }
++        made
++    }
++
+     fn draw_overlay(
+         &mut self,
+         encoder: &mut wgpu::CommandEncoder,
 diff --git a/crates/horizon-client-render/src/gfx/frame_gen.rs b/crates/horizon-client-render/src/gfx/frame_gen.rs
-index e205068..ac95653 100644
+index e205068..1917892 100644
 --- a/crates/horizon-client-render/src/gfx/frame_gen.rs
 +++ b/crates/horizon-client-render/src/gfx/frame_gen.rs
 @@ -6,6 +6,11 @@
@@ -332,7 +463,7 @@ index e205068..ac95653 100644
      /// The present thread failed to show a frame (or died): until the renderer has
      /// acquired a frame itself, the normal path runs and handles the surface.
      pub paused: bool,
-@@ -55,6 +257,26 @@ pub struct FrameGen {
+@@ -55,6 +257,30 @@ pub struct FrameGen {
      interval: Duration,
      /// The last frame's unjittered `view_proj` and camera.
      previous: Option<(DMat4, DVec3)>,
@@ -349,6 +480,10 @@ index e205068..ac95653 100644
 +    /// `frame_generation_allow_post`: made frames with a post pass in the way. Off, a shader
 +    /// pack's post passes (or Horizon's own) hold them back.
 +    pub allow_post: bool,
++    /// The first picture `adopt` took, and the first it refused, logged once each: a device
++    /// test reads the log instead of guessing.
++    adopted: bool,
++    adopt_refused: bool,
 +    /// The frame rate cap the limiter paces to, in frames a second (`0` or `>= 260`: none):
 +    /// the cutoff follows it down (`cutoffs`).
 +    cap: i32,
@@ -359,7 +494,18 @@ index e205068..ac95653 100644
      /// The last frame's hand vertices and the bob and view they were drawn with.
      hand: Vec<crate::mesher::Vertex>,
      hand_view: Mat4,
-@@ -104,12 +326,23 @@ impl FrameGen {
+@@ -79,6 +305,10 @@ struct Gpu {
+     /// This frame's world at the screen's size, and bindings that copy it or the
+     /// interpolation's output (`Post::finish_with`).
+     world: wgpu::TextureView,
++    /// `world`'s texture: a finished picture is copied into it (`adopt`).
++    world_texture: wgpu::Texture,
++    /// Its format, which the copy into it has to match exactly.
++    world_format: wgpu::TextureFormat,
+     world_group: wgpu::BindGroup,
+     output_group: wgpu::BindGroup,
+     /// The next interpolation has no previous frame.
+@@ -104,12 +334,25 @@ impl FrameGen {
      pub fn new() -> Self {
          Self {
              on: false,
@@ -377,13 +523,15 @@ index e205068..ac95653 100644
 +            fps_filled: 0,
 +            frame_started: None,
 +            allow_post: false,
++            adopted: false,
++            adopt_refused: false,
 +            cap: 0,
 +            held: None,
 +            recovered: None,
              hand: Vec::new(),
              hand_view: Mat4::IDENTITY,
              offscreen_generated: None,
-@@ -129,6 +362,7 @@ impl FrameGen {
+@@ -129,6 +372,7 @@ impl FrameGen {
          (self.real, self.made) = (0, 0);
          self.last = None;
          self.previous = None;
@@ -391,7 +539,7 @@ index e205068..ac95653 100644
          self.hand.clear();
          if let Some(motion) = &mut self.motion {
              motion.reset();
-@@ -189,11 +423,105 @@ impl FrameGen {
+@@ -189,11 +433,105 @@ impl FrameGen {
              .track(entities, spans, camera);
      }
  
@@ -497,18 +645,171 @@ index e205068..ac95653 100644
          previous.map(|(p, pc)| super::world_post::reprojection(p, pc, current, camera).as_mat4())
      }
  
-@@ -299,7 +627,9 @@ impl FrameGen {
+@@ -250,25 +588,31 @@ impl FrameGen {
+     ) -> wgpu::TextureView {
+         let size = [config.width, config.height];
+         if self.gpu.as_ref().is_none_or(|g| g.size != size) {
+-            let world = device
+-                .create_texture(&wgpu::TextureDescriptor {
+-                    label: Some("Frame generation world"),
+-                    size: wgpu::Extent3d {
+-                        width: size[0],
+-                        height: size[1],
+-                        depth_or_array_layers: 1,
+-                    },
+-                    mip_level_count: 1,
+-                    sample_count: 1,
+-                    dimension: wgpu::TextureDimension::D2,
+-                    format: config.format.remove_srgb_suffix(),
+-                    // COPY_SRC: the interpolation keeps it as the previous frame.
+-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+-                        | wgpu::TextureUsages::TEXTURE_BINDING
+-                        | wgpu::TextureUsages::COPY_SRC,
+-                    view_formats: &[],
+-                })
+-                .create_view(&Default::default());
++            // The texture in the frame's own format, so a finished picture copies into it
++            // (`adopt`); its view in the linear one the post passes and the interpolation use.
++            let world_texture = device.create_texture(&wgpu::TextureDescriptor {
++                label: Some("Frame generation world"),
++                size: wgpu::Extent3d {
++                    width: size[0],
++                    height: size[1],
++                    depth_or_array_layers: 1,
++                },
++                mip_level_count: 1,
++                sample_count: 1,
++                dimension: wgpu::TextureDimension::D2,
++                format: config.format,
++                // COPY_SRC: the interpolation keeps it as the previous frame; COPY_DST: a
++                // finished picture is copied into it.
++                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
++                    | wgpu::TextureUsages::TEXTURE_BINDING
++                    | wgpu::TextureUsages::COPY_SRC
++                    | wgpu::TextureUsages::COPY_DST,
++                view_formats: &[config.format.remove_srgb_suffix()],
++            });
++            let world = world_texture.create_view(&wgpu::TextureViewDescriptor {
++                format: Some(config.format.remove_srgb_suffix()),
++                ..Default::default()
++            });
+             let interpolation = interpolation::Interpolation::new(device, size);
+             self.gpu = Some(Gpu {
+                 size,
+@@ -277,6 +621,8 @@ impl FrameGen {
+                 output_group: post.bind(device, interpolation.output()),
+                 interpolation,
+                 world,
++                world_texture,
++                world_format: config.format,
+                 reset: true,
+             });
+         }
+@@ -296,10 +642,101 @@ impl FrameGen {
+         screen: &wgpu::TextureView,
+         generated: &wgpu::TextureView,
+         camera: &Camera,
++    ) -> bool {
++        self.make_frame(
++            device,
++            queue,
++            encoder,
++            post,
++            Some(screen),
++            generated,
++            camera,
++        )
++    }
++
++    /// The made frame when `adopt` copied this frame's picture into the world (a shader
++    /// pack's post passes, or Horizon's own, finished it): the screen already holds it, so
++    /// only the interpolation and the made frame's own draw are left.
++    #[allow(clippy::too_many_arguments)]
++    pub fn generate_adopted(
++        &mut self,
++        device: &wgpu::Device,
++        queue: &wgpu::Queue,
++        encoder: &mut wgpu::CommandEncoder,
++        post: &super::world_post::Post,
++        generated: &wgpu::TextureView,
++        camera: &Camera,
++    ) -> bool {
++        self.make_frame(device, queue, encoder, post, None, generated, camera)
++    }
++
++    /// Copies a finished picture into the world the made frames are made from: a shader
++    /// pack's or Horizon's own post passes end in the frame's own texture, and the made frame
++    /// has to be made from that picture, not from the world before it. False — and the
++    /// interpolation starts over — when the picture is another size or format: a copy like
++    /// that is a broken picture, never a trail.
++    pub fn adopt(&mut self, encoder: &mut wgpu::CommandEncoder, picture: &wgpu::Texture) -> bool {
++        let Some(gpu) = self.gpu.as_mut() else {
++            return false;
++        };
++        let size = picture.size();
++        if !adopt_fits(size, picture.format(), gpu.size, gpu.world_format) {
++            gpu.reset = true;
++            if !self.adopt_refused {
++                self.adopt_refused = true;
++                log::info!(
++                    "Horizon frame generation: a {}x{} {:?} picture cannot be the {}x{} {:?} \
++                     world of a made frame; not interpolating post passes",
++                    size.width,
++                    size.height,
++                    picture.format(),
++                    gpu.size[0],
++                    gpu.size[1],
++                    gpu.world_format
++                );
++            }
++            return false;
++        }
++        encoder.copy_texture_to_texture(
++            picture.as_image_copy(),
++            gpu.world_texture.as_image_copy(),
++            wgpu::Extent3d {
++                width: gpu.size[0],
++                height: gpu.size[1],
++                depth_or_array_layers: 1,
++            },
++        );
++        if !self.adopted {
++            self.adopted = true;
++            log::info!(
++                "Horizon frame generation: made frames are running through post passes \
++                 ({}x{} {:?})",
++                size.width,
++                size.height,
++                picture.format()
++            );
++        }
++        true
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    fn make_frame(
++        &mut self,
++        device: &wgpu::Device,
++        queue: &wgpu::Queue,
++        encoder: &mut wgpu::CommandEncoder,
++        post: &super::world_post::Post,
++        screen: Option<&wgpu::TextureView>,
++        generated: &wgpu::TextureView,
++        camera: &Camera,
      ) -> bool {
          let gpu = self.gpu.as_mut().expect("world() ran this frame");
-         post.finish_with(encoder, screen, &gpu.world_group, None);
+-        post.finish_with(encoder, screen, &gpu.world_group, None);
 -        let reset = gpu.reset || camera.reproject.is_none();
++        if let Some(screen) = screen {
++            post.finish_with(encoder, screen, &gpu.world_group, None);
++        }
 +        // The first frame, or one the camera jumped to (`camera_jump`): the interpolation
 +        // starts over from it rather than making a frame between two unrelated views.
 +        let reset = gpu.reset || camera.reproject.is_none() || self.cut;
          let reproject = camera.reproject.unwrap_or(Mat4::IDENTITY);
          let object_motion = self
              .motion
-@@ -393,6 +723,69 @@ impl FrameGen {
+@@ -393,6 +830,80 @@ impl FrameGen {
      }
  }
  
@@ -531,6 +832,17 @@ index e205068..ac95653 100644
 +    let floor = (rate * 0.8).max(MIN_FLOOR).min(MIN_FPS);
 +    let resume = (floor + 8.0).min(rate - 1.0).max(floor + 1.0);
 +    (floor, resume)
++}
++
++/// Whether a finished picture can be the world of a made frame: the copy between them needs
++/// the same size and the same format exactly, and a copy that is not is a broken picture.
++fn adopt_fits(
++    picture: wgpu::Extent3d,
++    picture_format: wgpu::TextureFormat,
++    world: [u32; 2],
++    world_format: wgpu::TextureFormat,
++) -> bool {
++    picture.width == world[0] && picture.height == world[1] && picture_format == world_format
 +}
 +
 +/// Where a `view_proj` looks: its forward and up in its own space (the frame's camera is
@@ -578,7 +890,7 @@ index e205068..ac95653 100644
  /// A frame to draw into, like the swapchain's.
  fn frame(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgpu::Texture {
      device.create_texture(&wgpu::TextureDescriptor {
-@@ -541,6 +934,240 @@ mod tests {
+@@ -541,6 +1052,240 @@ mod tests {
          }
      }
  
@@ -1367,7 +1679,7 @@ index 8b4f811..c8a1a60 100644
      }
      fn exiting(&mut self, _events: &ActiveEventLoop) {}
 diff --git a/crates/horizon-client/src/ha_launcher/launcher_pages.rs b/crates/horizon-client/src/ha_launcher/launcher_pages.rs
-index 40ab831..cf99e09 100644
+index 40ab831..e6cc94e 100644
 --- a/crates/horizon-client/src/ha_launcher/launcher_pages.rs
 +++ b/crates/horizon-client/src/ha_launcher/launcher_pages.rs
 @@ -14,6 +14,12 @@ use winit::{
@@ -4306,7 +4618,7 @@ index 40ab831..cf99e09 100644
                      ),
 +                    (
 +                        "Frame generation with shader packs",
-+                        "Experimental: made frames also while a shader pack draws its own post passes. Off unless you need it",
++                        "Shaders draw their own post-processing; with this on, frame generation keeps running and fast camera turns may smear slightly.",
 +                        SettingControl::Toggle(
 +                            crate::ha_launcher::client::graphics::Graphics::read(
 +                                &self.catalog.config.game_home(&self.home),
@@ -7633,10 +7945,10 @@ index 0000000..7c45e0b
 +}
 diff --git a/crates/horizon-client/src/ha_launcher/zl2_graphics.rs b/crates/horizon-client/src/ha_launcher/zl2_graphics.rs
 new file mode 100644
-index 0000000..8abab7d
+index 0000000..55a8f49
 --- /dev/null
 +++ b/crates/horizon-client/src/ha_launcher/zl2_graphics.rs
-@@ -0,0 +1,1527 @@
+@@ -0,0 +1,1694 @@
 +//! The ZL2 shell's "Graphics & Frame Generation" page: a simple, full-screen page over the
 +//! launcher that writes the game's own `horizon-graphics.txt` (frame generation, resolution
 +//! scale, anti-aliasing) and `options.txt` (the frame rate cap).
@@ -7819,6 +8131,7 @@ index 0000000..8abab7d
 +const PRESET_H: f32 = 54.0;
 +const PRESET_GAP: f32 = 8.0;
 +const FG_H: f32 = 76.0;
++const ALLOW_POST_H: f32 = 88.0;
 +const SCALE_H: f32 = 88.0;
 +const AA_H: f32 = 82.0;
 +const FPS_H: f32 = 82.0;
@@ -7879,6 +8192,7 @@ index 0000000..8abab7d
 +    cw: f32,
 +    preset_rects: [[f32; 4]; 4],
 +    fg: [f32; 4],
++    allow_post: [f32; 4],
 +    scale: [f32; 4],
 +    slider: [f32; 4],
 +    aa: [f32; 4],
@@ -8064,7 +8378,13 @@ index 0000000..8abab7d
 +        let mut g = Graphics::read(&dir);
 +        // The page's cached copy is stale the moment this writes: the next frame re-reads.
 +        forget_cache();
-+        let before = (g.frame_generation, g.taa, g.fxaa, g.resolution_scale);
++        let before = (
++            g.frame_generation,
++            g.taa,
++            g.fxaa,
++            g.resolution_scale,
++            g.frame_generation_allow_post,
++        );
 +        let mut graphics_changed = false;
 +
 +        match action {
@@ -8104,7 +8424,15 @@ index 0000000..8abab7d
 +            GfxAction::Close => {}
 +        }
 +
-+        if before != (g.frame_generation, g.taa, g.fxaa, g.resolution_scale) {
++        if before
++            != (
++                g.frame_generation,
++                g.taa,
++                g.fxaa,
++                g.resolution_scale,
++                g.frame_generation_allow_post,
++            )
++        {
 +            graphics_changed = true;
 +        }
 +
@@ -8217,6 +8545,8 @@ index 0000000..8abab7d
 +    let mut y = top + preset_h + ROW_GAP;
 +    let fg = [x, y, cw, FG_H];
 +    y += FG_H + ROW_GAP;
++    let allow_post = [x, y, cw, ALLOW_POST_H];
++    y += ALLOW_POST_H + ROW_GAP;
 +    let scale = [x, y, cw, SCALE_H];
 +    let slider = [x + PAD, y + 46.0, inner, 28.0];
 +    y += SCALE_H + ROW_GAP;
@@ -8224,12 +8554,23 @@ index 0000000..8abab7d
 +    y += AA_H + ROW_GAP;
 +    let fps = [x, y, cw, FPS_H];
 +
-+    let total = preset_h + ROW_GAP + FG_H + ROW_GAP + SCALE_H + ROW_GAP + AA_H + ROW_GAP + FPS_H;
++    let total = preset_h
++        + ROW_GAP
++        + FG_H
++        + ROW_GAP
++        + ALLOW_POST_H
++        + ROW_GAP
++        + SCALE_H
++        + ROW_GAP
++        + AA_H
++        + ROW_GAP
++        + FPS_H;
 +    PageLayout {
 +        x,
 +        cw,
 +        preset_rects,
 +        fg,
++        allow_post,
 +        scale,
 +        slider,
 +        aa,
@@ -8256,6 +8597,13 @@ index 0000000..8abab7d
 +        list,
 +        layout.fg,
 +        Some(GfxAction::ToggleFrameGeneration),
++        false,
++    );
++    push_hit(
++        &mut hits,
++        list,
++        layout.allow_post,
++        Some(GfxAction::ToggleAllowPost),
 +        false,
 +    );
 +    push_hit(&mut hits, list, layout.slider, None, true);
@@ -8589,6 +8937,11 @@ index 0000000..8abab7d
 +    };
 +    let pack = if g.shader_pack.is_empty() {
 +        ("No shader pack: it won't stop frame generation.", false)
++    } else if g.frame_generation_allow_post {
++        (
++            "Shader pack selected: experimental frame generation under its post pass.",
++            false,
++        )
 +    } else {
 +        ("Shader pack selected: it can stop frame generation.", true)
 +    };
@@ -8609,7 +8962,8 @@ index 0000000..8abab7d
 +        return ("Frame generation is off", th.text_muted);
 +    }
 +    let certain = matches!(g.hdr, HdrMode::On) || g.dynamic_resolution;
-+    let may = !matches!(g.hdr, HdrMode::Off) || !g.shader_pack.is_empty();
++    let may = !matches!(g.hdr, HdrMode::Off)
++        || (!g.shader_pack.is_empty() && !g.frame_generation_allow_post);
 +    if certain {
 +        ("Will stop", th.danger)
 +    } else if may {
@@ -8637,7 +8991,14 @@ index 0000000..8abab7d
 +    for (rect, preset) in layout.preset_rects.iter().zip(Preset::ALL) {
 +        draw_preset(ui, *rect, preset, selected == preset, th);
 +    }
-+    draw_frame_generation(ui, layout.fg, g.frame_generation, th);
++    draw_frame_generation(
++        ui,
++        layout.fg,
++        g.frame_generation,
++        g.frame_generation_allow_post,
++        th,
++    );
++    draw_allow_post(ui, layout.allow_post, g.frame_generation_allow_post, th);
 +    draw_scale(
 +        ui,
 +        layout,
@@ -8660,11 +9021,12 @@ index 0000000..8abab7d
 +    );
 +
 +    let fps_selected = cap.and_then(|cap| FpsCap::ALL.iter().position(|saved| *saved == cap));
++    let needed = needed_fps(max_fps);
 +    let subtitle = match cap {
-+        Some(FpsCap::Screen) => "Follows your display; no cap of its own.".to_owned(),
-+        Some(FpsCap::Fps60) => "60 fps keeps the phone cooler.".to_owned(),
-+        Some(FpsCap::Fps120) => "120 fps is smoother and warmer.".to_owned(),
-+        None => format!("Now capped at {max_fps} fps."),
++        Some(FpsCap::Screen) => format!("Screen rate → made frames need ≥{needed} fps."),
++        Some(FpsCap::Fps60) => format!("Your cap 60 → made frames need ≥{needed} fps."),
++        Some(FpsCap::Fps120) => format!("Your cap 120 → made frames need ≥{needed} fps."),
++        None => format!("Your cap {max_fps} → made frames need ≥{needed} fps."),
 +    };
 +    draw_segments(
 +        ui,
@@ -8721,14 +9083,29 @@ index 0000000..8abab7d
 +    );
 +}
 +
++/// The frame generation group's status: the normal mode, or the experimental post-pass mode.
++fn frame_gen_badge(mode: FrameGeneration, allow_post: bool) -> &'static str {
++    if mode == FrameGeneration::Fsr31 && allow_post {
++        "FSR 3.1 · with post"
++    } else {
++        mode.label()
++    }
++}
++
 +/// The frame generation row: a switch, the mode's name and the one-line warning.
-+fn draw_frame_generation(ui: &mut Ui, rect: [f32; 4], mode: FrameGeneration, th: ResolvedTheme) {
++fn draw_frame_generation(
++    ui: &mut Ui,
++    rect: [f32; 4],
++    mode: FrameGeneration,
++    allow_post: bool,
++    th: ResolvedTheme,
++) {
 +    let [x, y, w, _h] = rect;
 +    card(ui, rect, th);
 +    let on = mode != FrameGeneration::Off;
 +    let switch = [x + w - PAD - 52.0, y + 10.0, 52.0, 32.0];
-+    let mode_text = mode.label();
-+    let fitted_mode = ui.fit_text(Face::SemiBold, 11.0, mode_text, 60.0);
++    let mode_text = frame_gen_badge(mode, allow_post);
++    let fitted_mode = ui.fit_text(Face::SemiBold, 11.0, mode_text, 140.0);
 +    let mode_w = ui.measure(Face::SemiBold, 11.0, &fitted_mode);
 +    let title_w = (switch[0] - 8.0 - mode_w - 8.0 - (x + PAD)).max(80.0);
 +    let title = ui.fit_text(Face::SemiBold, 13.5, "Frame generation", title_w);
@@ -8763,6 +9140,62 @@ index 0000000..8abab7d
 +        th.text_muted,
 +        &subtitle,
 +    );
++}
++
++/// The experimental row under frame generation: allowed with a shader pack's own post pass.
++fn draw_allow_post(ui: &mut Ui, rect: [f32; 4], on: bool, th: ResolvedTheme) {
++    let [x, y, w, _h] = rect;
++    card(ui, rect, th);
++    let switch = [x + w - PAD - 52.0, y + 10.0, 52.0, 32.0];
++    let title_w = (switch[0] - 8.0 - (x + PAD)).max(80.0);
++    let title = ui.fit_text(
++        Face::SemiBold,
++        13.5,
++        "With shader packs (experimental)",
++        title_w,
++    );
++    ui.text(
++        Face::SemiBold,
++        13.5,
++        x + PAD,
++        y + 10.0,
++        th.text_primary,
++        &title,
++    );
++    draw_switch(ui, switch[0], switch[1], on, th);
++    let first = ui.fit_text(
++        Face::Regular,
++        10.5,
++        "Shader packs draw their own post pass;",
++        w - PAD * 2.0,
++    );
++    ui.text(
++        Face::Regular,
++        10.5,
++        x + PAD,
++        y + 44.0,
++        th.text_muted,
++        &first,
++    );
++    let second = ui.fit_text(
++        Face::Regular,
++        10.5,
++        "frame generation still runs, but fast turns may smear.",
++        w - PAD * 2.0,
++    );
++    ui.text(
++        Face::Regular,
++        10.5,
++        x + PAD,
++        y + 60.0,
++        th.text_muted,
++        &second,
++    );
++}
++
++/// How many real frames the made ones need at this cap: 80% of it, kept inside 24..=45 fps.
++fn needed_fps(max_fps: u32) -> u32 {
++    (max_fps as f32 * 0.8).max(24.0).min(45.0).round() as u32
 +}
 +
 +/// The resolution scale: title, live percentage and buffer size, then a slider.
@@ -9102,6 +9535,52 @@ index 0000000..8abab7d
 +    }
 +
 +    #[test]
++    fn the_allow_post_flag_changes_the_pack_diagnostic_and_verdict() {
++        let allowed = Graphics {
++            shader_pack: "shaderpacks/BSL_v8.zip".to_owned(),
++            frame_generation: FrameGeneration::Fsr31,
++            frame_generation_allow_post: true,
++            ..Graphics::default()
++        };
++        let lines = diagnostics(&allowed);
++        assert!(!lines[1].1);
++        assert!(lines[1].0.contains("experimental"));
++        assert_eq!(
++            footer_verdict(&allowed, ResolvedTheme::default()).0,
++            "Will run"
++        );
++
++        let blocked = Graphics {
++            frame_generation_allow_post: false,
++            ..allowed
++        };
++        assert!(diagnostics(&blocked)[1].1);
++        assert_eq!(
++            footer_verdict(&blocked, ResolvedTheme::default()).0,
++            "May stop"
++        );
++    }
++
++    #[test]
++    fn made_frames_need_the_documented_floor() {
++        assert_eq!(needed_fps(30), 24);
++        assert_eq!(needed_fps(60), 45);
++        assert_eq!(needed_fps(120), 45);
++        assert_eq!(needed_fps(260), 45);
++        assert_eq!(needed_fps(0), 24);
++    }
++
++    #[test]
++    fn the_frame_gen_badge_names_the_post_mode() {
++        assert_eq!(frame_gen_badge(FrameGeneration::Fsr31, false), "FSR 3.1");
++        assert_eq!(
++            frame_gen_badge(FrameGeneration::Fsr31, true),
++            "FSR 3.1 · with post"
++        );
++        assert_eq!(frame_gen_badge(FrameGeneration::Off, true), "Off");
++    }
++
++    #[test]
 +    fn taa_is_what_the_aa_row_shows_when_a_file_has_both() {
 +        let mut g = Graphics::default();
 +        g.fxaa = true;
@@ -9166,10 +9645,10 @@ index 0000000..8abab7d
 +}
 diff --git a/crates/horizon-client/src/ha_launcher/zl2_ingame.rs b/crates/horizon-client/src/ha_launcher/zl2_ingame.rs
 new file mode 100644
-index 0000000..7e8c10d
+index 0000000..795ed1e
 --- /dev/null
 +++ b/crates/horizon-client/src/ha_launcher/zl2_ingame.rs
-@@ -0,0 +1,1206 @@
+@@ -0,0 +1,1464 @@
 +//! The in-game right-hand sidebar (ZLR's floating rail): frame generation, the frame rate, the
 +//! world's resolution scale, TAA / FXAA, the pacing mode and the way back to the launcher, over
 +//! the HUD of a world.
@@ -9217,12 +9696,14 @@ index 0000000..7e8c10d
 +
 +use std::{
 +    cell::RefCell,
-+    path::PathBuf,
++    path::{Path, PathBuf},
 +    time::{Duration, Instant},
 +};
 +
 +use crate::ha_launcher::client::{
++    gfx::FrameGenBlock,
 +    graphics::{self, FrameGeneration, Graphics, Pacing},
++    settings::Settings,
 +    ui_theme::{Face, Icon, ResolvedTheme, Ui, active_theme, color},
 +};
 +use crate::hud::{HudAtlas, HudBatch};
@@ -9244,10 +9725,6 @@ index 0000000..7e8c10d
 +const HEADER_H: f32 = 40.0;
 +const FPS_H: f32 = 52.0;
 +const FPS_H_TIGHT: f32 = 44.0;
-+const ROW_H: f32 = 42.0;
-+const ROW_GAP: f32 = 5.0;
-+const ROW_H_TIGHT: f32 = 36.0;
-+const ROW_GAP_TIGHT: f32 = 4.0;
 +/// A tap is a press and a release on the same control with less than a finger's width of travel,
 +/// the rule `Launcher::activate` and the launcher's Graphics page use.
 +const TAP_SLOP: f32 = 12.0;
@@ -9274,6 +9751,12 @@ index 0000000..7e8c10d
 +    ToggleTaa,
 +    /// FXAA (`fxaa`); turning it on turns TAA off.
 +    ToggleFxaa,
++    /// The frame rate cap (`maxFps` in `options.txt`) on to the next of 30, 60, 90, 120 and
++    /// none. The game reads it when a world opens, so it lands there, not in this one.
++    CycleTargetFps,
++    /// `frameGenerationAllowPost`: made frames through shader packs' and Horizon's own post
++    /// passes (experimental).
++    ToggleAllowPost,
 +    /// Fold the panel away.
 +    Close,
 +    /// Back to Horizon Android's launcher (`ha_launcher`): a world saved first.
@@ -9315,6 +9798,8 @@ index 0000000..7e8c10d
 +enum Row {
 +    Close,
 +    FrameGen,
++    TargetFps,
++    AllowPost,
 +    ScaleDown,
 +    ScaleUp,
 +    Taa,
@@ -9380,8 +9865,9 @@ index 0000000..7e8c10d
 +    held: Option<bool>,
 +    /// The renderer's own reason line (`FrameGenBlock::reason`), translated by the i18n table.
 +    reason: Option<&'static str>,
-+    /// The game's file as the panel last read it.
++    /// The game's file as the panel last read it, and `options.txt`'s frame rate cap.
 +    gfx: Graphics,
++    max_fps: u32,
 +    dir: PathBuf,
 +    text: String,
 +    read_at: Option<Instant>,
@@ -9395,6 +9881,7 @@ index 0000000..7e8c10d
 +    pub(super) fn new() -> Self {
 +        let dir = Self::game_dir();
 +        let gfx = Graphics::read(&dir);
++        let max_fps = Settings::load(&dir.join("options.txt")).max_fps;
 +        let text = std::fs::read_to_string(dir.join(graphics::FILE)).unwrap_or_default();
 +        Self {
 +            open: false,
@@ -9410,6 +9897,7 @@ index 0000000..7e8c10d
 +            held: None,
 +            reason: None,
 +            gfx,
++            max_fps,
 +            dir,
 +            text,
 +            read_at: None,
@@ -9480,6 +9968,7 @@ index 0000000..7e8c10d
 +                self.share,
 +                self.held,
 +                self.reason,
++                self.max_fps,
 +                self.error.as_deref(),
 +                &mut hits,
 +            );
@@ -9629,6 +10118,15 @@ index 0000000..7e8c10d
 +                    g.taa = false;
 +                }
 +            }),
++            InGameAction::CycleTargetFps => {
++                let next = next_cap(self.max_fps);
++                write_max_fps(&self.dir, next)?;
++                self.max_fps = next;
++                Ok(())
++            }
++            InGameAction::ToggleAllowPost => self.change(|g| {
++                g.frame_generation_allow_post = !g.frame_generation_allow_post;
++            }),
 +        }
 +    }
 +
@@ -9677,6 +10175,8 @@ index 0000000..7e8c10d
 +            Target::Rail(rail) => self.pending = rail.action(),
 +            Target::Row(Row::Close) => self.open = false,
 +            Target::Row(Row::FrameGen) => self.pending = Some(InGameAction::ToggleFrameGen),
++            Target::Row(Row::TargetFps) => self.pending = Some(InGameAction::CycleTargetFps),
++            Target::Row(Row::AllowPost) => self.pending = Some(InGameAction::ToggleAllowPost),
 +            Target::Row(Row::ScaleDown) => self.pending = Some(InGameAction::ScaleDown),
 +            Target::Row(Row::ScaleUp) => self.pending = Some(InGameAction::ScaleUp),
 +            Target::Row(Row::Taa) => self.pending = Some(InGameAction::ToggleTaa),
@@ -9703,6 +10203,7 @@ index 0000000..7e8c10d
 +            self.gfx = Graphics::read(&self.dir);
 +            self.text = text;
 +        }
++        self.max_fps = Settings::load(&self.dir.join("options.txt")).max_fps;
 +    }
 +
 +    /// Loads the game's file, changes it, saves it, and checks that the file is what it saved:
@@ -9715,6 +10216,7 @@ index 0000000..7e8c10d
 +            g.fxaa,
 +            g.resolution_scale,
 +            g.pacing,
++            g.frame_generation_allow_post,
 +        );
 +        edit(&mut g);
 +        if (
@@ -9723,6 +10225,7 @@ index 0000000..7e8c10d
 +            g.fxaa,
 +            g.resolution_scale,
 +            g.pacing,
++            g.frame_generation_allow_post,
 +        ) == before
 +        {
 +            return Ok(());
@@ -9799,21 +10302,105 @@ index 0000000..7e8c10d
 +    }
 +}
 +
-+/// The panel's height with the spacing it uses: room for six rows, or five when tight.
-+fn content_height(compact: bool) -> f32 {
-+    if compact {
-+        2.0 * PAD_V + 34.0 + FPS_H_TIGHT + 5.0 * (ROW_H_TIGHT + ROW_GAP_TIGHT)
++/// The diagnostics line in the panel's foot, in dp.
++const DIAG_H: f32 = 18.0;
++
++/// The panel's parts that do not grow with its seven rows: the padding, the header, the frame
++/// rate, the way back, the diagnostics line and the gaps between them.
++fn fixed_height(compact: bool) -> f32 {
++    let (pad_v, header, fps, back, gap) = if compact {
++        (7.0, 28.0, FPS_H_TIGHT, 34.0, 2.0)
 +    } else {
-+        2.0 * PAD_V + HEADER_H + FPS_H + 6.0 * (ROW_H + ROW_GAP)
++        (PAD_V, HEADER_H, FPS_H, 40.0, 3.0)
++    };
++    2.0 * pad_v + header + fps + back + DIAG_H + 10.0 * gap
++}
++
++/// The panel's comfortable height: seven rows of 30 dp, or 24 on a tight screen.
++fn content_height(compact: bool) -> f32 {
++    fixed_height(compact) + 7.0 * if compact { 24.0 } else { 30.0 }
++}
++
++/// The cap a tap on the target frame rate takes the panel to: 30, 60, 90, 120 and none. `0`
++/// and 260 and up are "no cap" in vanilla, and any other value the file holds starts over at 30.
++fn next_cap(max_fps: u32) -> u32 {
++    match max_fps {
++        30 => 60,
++        60 => 90,
++        90 => 120,
++        120 => 260,
++        _ => 30,
 +    }
 +}
 +
-+fn row_height(compact: bool) -> f32 {
-+    if compact { ROW_H_TIGHT } else { ROW_H }
++/// The cap as the row shows it.
++fn cap_text(max_fps: u32) -> String {
++    match max_fps {
++        0 => "Unlimited".to_owned(),
++        n if n >= 260 => "Unlimited".to_owned(),
++        n => n.to_string(),
++    }
 +}
 +
-+fn row_gap(compact: bool) -> f32 {
-+    if compact { ROW_GAP_TIGHT } else { ROW_GAP }
++/// The floor the gate holds the made frames under, from the cap: the renderer lowers vanilla's
++/// 30 a second with a low cap, never under 24, never over 45.
++fn floor_for(max_fps: u32) -> f32 {
++    let cap = match max_fps {
++        0 => 260.0,
++        n if n >= 260 => 260.0,
++        n => n as f32,
++    };
++    (cap * 0.8).max(24.0).min(45.0)
++}
++
++/// The present thread, as the block tells it: a block past `Paused` proves it is running, and
++/// `Off`/`Slow` are decided before the thread is looked at.
++fn present_thread(reason: Option<&'static str>) -> &'static str {
++    let Some(reason) = reason else {
++        return "n/a";
++    };
++    if reason == FrameGenBlock::Paused.reason() {
++        "paused"
++    } else if reason == FrameGenBlock::Off.reason() || reason == FrameGenBlock::Slow.reason() {
++        "n/a"
++    } else {
++        "running"
++    }
++}
++
++/// The surface's present mode, as the block tells it: `Running`/`PostAllowed` got past the Fifo
++/// check, `NotFifo`/`Surface` did not, and the blocks decided before it say nothing.
++fn surface_state(reason: Option<&'static str>) -> &'static str {
++    let Some(reason) = reason else {
++        return "n/a";
++    };
++    if reason == FrameGenBlock::NotFifo.reason() || reason == FrameGenBlock::Surface.reason() {
++        "other"
++    } else if reason == FrameGenBlock::Running.reason()
++        || reason == FrameGenBlock::PostAllowed.reason()
++    {
++        "fifo"
++    } else {
++        "n/a"
++    }
++}
++
++/// Writes `maxFps` into `options.txt` and reads it back: the game reads it when a world opens.
++fn write_max_fps(dir: &Path, fps: u32) -> Result<(), String> {
++    let path = dir.join("options.txt");
++    let mut settings = Settings::load(&path);
++    if settings.max_fps == fps {
++        return Ok(());
++    }
++    settings.max_fps = fps;
++    settings.save(&path);
++    if Settings::load(&path).max_fps != fps {
++        return Err(format!(
++            "Could not save the frame rate cap ({}).",
++            path.display()
++        ));
++    }
++    Ok(())
 +}
 +
 +fn stepped_scale(current: u32, delta: i32) -> u32 {
@@ -9922,12 +10509,12 @@ index 0000000..7e8c10d
 +    share: Option<f32>,
 +    held: Option<bool>,
 +    reason: Option<&'static str>,
++    max_fps: u32,
 +    error: Option<&str>,
 +    hits: &mut Vec<Hit>,
 +) {
-+    let [full_x, y, full_w, full_h] = rect;
++    let [full_x, y, w, full_h] = rect;
 +    // The slide-in: the panel comes out from under the rail, at full size, fading in.
-+    let w = full_w;
 +    let x = full_x + (1.0 - ease) * 12.0;
 +    let alpha = ease.clamp(0.0, 1.0);
 +    ui.rounded(
@@ -9946,25 +10533,26 @@ index 0000000..7e8c10d
 +        PANEL_RADIUS,
 +        color::with_alpha(theme.border, 0.9 * alpha),
 +    );
-+    let inner_x = x + PAD;
-+    let inner_w = (w - 2.0 * PAD).max(80.0);
 +    let compact = layout.compact;
-+    let rh = row_height(compact);
-+    let gap = row_gap(compact);
-+    let mut cy = y + PAD_V;
++    let pad = if compact { 12.0 } else { PAD };
++    let pad_v = if compact { 7.0 } else { PAD_V };
++    let gap = if compact { 2.0 } else { 3.0 };
++    let inner_x = x + pad;
++    let inner_w = (w - 2.0 * pad).max(70.0);
++    let mut cy = y + pad_v;
 +
 +    // The header: what this is, and the way to fold it away.
-+    let header_h = if compact { 34.0 } else { HEADER_H };
++    let header_h = if compact { 28.0 } else { HEADER_H };
 +    let title = ui.fit_text(Face::SemiBold, 12.0, "IN-GAME", inner_w - 40.0);
 +    ui.text(
 +        Face::SemiBold,
 +        12.0,
 +        inner_x,
-+        cy + 10.0,
++        cy + 6.0,
 +        color::with_alpha(theme.text_muted, alpha),
 +        &title,
 +    );
-+    let close = [inner_x + inner_w - 30.0, cy + 4.0, 30.0, 30.0];
++    let close = [inner_x + inner_w - 30.0, cy + 1.0, 30.0, 30.0];
 +    ui.rounded(
 +        close[0],
 +        close[1],
@@ -9981,146 +10569,215 @@ index 0000000..7e8c10d
 +        color::with_alpha(theme.text_primary, alpha),
 +    );
 +    hits.push(Hit::new(close, Target::Row(Row::Close)));
-+    cy += header_h;
++    cy += header_h + gap;
 +
-+    // The frame rate, and how much of what the screen shows frame generation made.
++    // The frame rate, and what frame generation is doing with it: the share it made, or the
++    // renderer's own reason for making none.
 +    let fps_h = if compact { FPS_H_TIGHT } else { FPS_H };
 +    let shown = match share {
 +        Some(s) if g.frame_generation != FrameGeneration::Off => fps * (1.0 + s),
 +        _ => fps,
 +    };
-+    let number = ui.fit_text(Face::SemiBold, 24.0, &format!("{shown:.0}"), 90.0);
++    let number_size = if compact { 20.0 } else { 24.0 };
++    let number = ui.fit_text(Face::SemiBold, number_size, &format!("{shown:.0}"), 90.0);
 +    ui.text(
 +        Face::SemiBold,
-+        24.0,
++        number_size,
 +        inner_x,
-+        cy + 2.0,
++        cy + 1.0,
 +        color::with_alpha(theme.text_primary, alpha),
 +        &number,
 +    );
-+    let num_w = ui.measure(Face::SemiBold, 24.0, &number);
++    let num_w = ui.measure(Face::SemiBold, number_size, &number);
 +    ui.text(
 +        Face::Regular,
-+        11.0,
++        10.5,
 +        inner_x + num_w + 5.0,
-+        cy + 12.0,
++        cy + number_size * 0.45,
 +        color::with_alpha(theme.text_muted, alpha),
 +        "fps",
 +    );
-+    let sub = match (g.frame_generation != FrameGeneration::Off, share) {
-+        (false, _) => "frame generation off".to_owned(),
-+        // The renderer says which condition is stopping it; that beats guessing from the numbers.
-+        (true, None) if reason.is_some() => reason.unwrap_or_default().to_owned(),
-+        (true, _) if held == Some(true) => "held: the real frames are under the floor".to_owned(),
-+        (true, Some(s)) => format!(
-+            "{} · {:.0}% made",
-+            g.frame_generation.label(),
-+            (s * 100.0).clamp(0.0, 100.0)
++    let experimental = g.frame_generation_allow_post;
++    let (sub, sub_tone) = match (g.frame_generation != FrameGeneration::Off, share) {
++        (true, Some(s)) => (
++            format!(
++                "made frames: {:.0}%{}",
++                (s * 100.0).clamp(0.0, 100.0),
++                if experimental { " (experimental)" } else { "" }
++            ),
++            theme.text_muted,
 +        ),
-+        // On, not held back by the frame rate, and still no made frame: the game's own gate
-+        // (HDR, a shader pack's post pass, menu blur, a non-Fifo surface) is stopping it.
-+        (true, None) => {
-+            "on, but the game is not making frames (shader pack, HDR or menu)".to_owned()
++        _ => {
++            let line = reason
++                .or_else(|| {
++                    held.filter(|held| *held)
++                        .map(|_| "held: the real frames are under the floor")
++                })
++                .unwrap_or("frame generation off");
++            let tone = match reason {
++                Some(reason)
++                    if reason == FrameGenBlock::Slow.reason()
++                        || reason == FrameGenBlock::Paused.reason() =>
++                {
++                    theme.danger
++                }
++                _ => theme.text_muted,
++            };
++            (
++                format!(
++                    "{line}{}",
++                    if experimental { " (experimental)" } else { "" }
++                ),
++                tone,
++            )
 +        }
 +    };
-+    let sub = ui.fit_text(Face::Regular, 11.0, &sub, inner_w);
++    let fitted = ui.fit_text(Face::Regular, 10.5, &sub, inner_w);
 +    ui.text(
 +        Face::Regular,
-+        11.0,
++        10.5,
 +        inner_x,
-+        cy + fps_h - 18.0,
-+        color::with_alpha(theme.text_muted, alpha),
-+        &sub,
++        cy + if compact { 24.0 } else { 34.0 },
++        color::with_alpha(sub_tone, alpha),
++        &fitted,
 +    );
 +    cy += fps_h + gap;
 +
++    // Seven rows share what is left between the frame rate and the foot; the way back and the
++    // diagnostics line stay where they are however tall the panel is.
++    let back_h = if compact { 34.0 } else { 40.0 };
++    let diag_y = y + full_h - pad_v - 12.0;
++    let back_y = (diag_y - gap - back_h - 4.0).max(cy + 7.0 * 24.0);
++    let row_h = ((back_y - gap - cy) / 7.0).clamp(if compact { 24.0 } else { 28.0 }, 40.0);
++
 +    // Frame generation.
-+    let row = [inner_x, cy, inner_w, rh];
++    let row = [inner_x, cy, inner_w, row_h];
 +    draw_row_plate(ui, theme, row, alpha);
-+    draw_row_text(
++    row_label(ui, theme, row, alpha, "Frame generation", None, 48.0);
++    row_value(ui, theme, row, alpha, g.frame_generation.label(), 48.0);
++    draw_switch(
++        ui,
++        theme,
++        inner_x + inner_w - 40.0,
++        cy + (row_h - 22.0) * 0.5,
++        g.frame_generation != FrameGeneration::Off,
++        alpha,
++    );
++    hits.push(Hit::new(row, Target::Row(Row::FrameGen)));
++    cy += row_h + gap;
++
++    // The frame rate cap the limiter paces to, written into options.txt for the next world.
++    let row = [inner_x, cy, inner_w, row_h];
++    draw_row_plate(ui, theme, row, alpha);
++    row_label(
 +        ui,
 +        theme,
 +        row,
 +        alpha,
-+        "Frame generation",
-+        g.frame_generation.label(),
++        "Target FPS",
++        Some(("takes effect next world", theme.text_muted)),
++        62.0,
++    );
++    row_value(ui, theme, row, alpha, &cap_text(max_fps), 62.0);
++    hits.push(Hit::new(row, Target::Row(Row::TargetFps)));
++    cy += row_h + gap;
++
++    // The floor the gate holds the made frames under, and where the real frame rate is against
++    // it. Read only: the renderer derives it from the cap.
++    let row = [inner_x, cy, inner_w, row_h];
++    draw_row_plate(ui, theme, row, alpha);
++    let floor = floor_for(max_fps);
++    let above = fps >= floor;
++    let now = format!("now {:.0} fps", fps);
++    row_label(
++        ui,
++        theme,
++        row,
++        alpha,
++        "Frame gen floor",
++        Some((
++            now.as_str(),
++            if above { theme.success } else { theme.danger },
++        )),
++        46.0,
++    );
++    row_value(ui, theme, row, alpha, &format!("{floor:.0}"), 46.0);
++    cy += row_h + gap;
++
++    // Made frames through shader packs' and Horizon's own post passes: experimental.
++    let row = [inner_x, cy, inner_w, row_h];
++    draw_row_plate(ui, theme, row, alpha);
++    row_label(
++        ui,
++        theme,
++        row,
++        alpha,
++        "Under shaders",
++        if experimental {
++            Some(("experimental", theme.danger))
++        } else {
++            None
++        },
++        48.0,
++    );
++    row_value(
++        ui,
++        theme,
++        row,
++        alpha,
++        if experimental { "On" } else { "Off" },
 +        48.0,
 +    );
 +    draw_switch(
 +        ui,
 +        theme,
 +        inner_x + inner_w - 40.0,
-+        cy + (rh - 22.0) * 0.5,
-+        g.frame_generation != FrameGeneration::Off,
++        cy + (row_h - 22.0) * 0.5,
++        experimental,
 +        alpha,
 +    );
-+    hits.push(Hit::new(row, Target::Row(Row::FrameGen)));
-+    cy += rh + gap;
++    hits.push(Hit::new(row, Target::Row(Row::AllowPost)));
++    cy += row_h + gap;
 +
 +    // The world's resolution scale, with a step either way.
-+    let row = [inner_x, cy, inner_w, rh];
++    let row = [inner_x, cy, inner_w, row_h];
 +    draw_row_plate(ui, theme, row, alpha);
-+    draw_row_text(
++    row_label(ui, theme, row, alpha, "Resolution scale", None, 74.0);
++    row_value(
 +        ui,
 +        theme,
 +        row,
 +        alpha,
-+        "Resolution scale",
 +        &format!("{}%", g.resolution_scale),
 +        74.0,
 +    );
-+    let btn = rh.min(30.0);
-+    let plus = [inner_x + inner_w - btn, cy + (rh - btn) * 0.5, btn, btn];
++    let btn = (row_h - 6.0).min(30.0);
++    let plus = [inner_x + inner_w - btn, cy + (row_h - btn) * 0.5, btn, btn];
 +    let minus = [plus[0] - btn - 6.0, plus[1], btn, btn];
 +    draw_step_button(ui, theme, minus, alpha, "-");
 +    draw_step_button(ui, theme, plus, alpha, "+");
 +    hits.push(Hit::new(minus, Target::Row(Row::ScaleDown)));
 +    hits.push(Hit::new(plus, Target::Row(Row::ScaleUp)));
-+    cy += rh + gap;
++    cy += row_h + gap;
 +
-+    // TAA and FXAA.
-+    for (row_id, label, on) in [(Row::Taa, "TAA", g.taa), (Row::Fxaa, "FXAA", g.fxaa)] {
-+        let row = [inner_x, cy, inner_w, rh];
-+        draw_row_plate(ui, theme, row, alpha);
-+        draw_row_text(
-+            ui,
-+            theme,
-+            row,
-+            alpha,
-+            label,
-+            if on { "On" } else { "Off" },
-+            48.0,
-+        );
-+        draw_switch(
-+            ui,
-+            theme,
-+            inner_x + inner_w - 40.0,
-+            cy + (rh - 22.0) * 0.5,
-+            on,
-+            alpha,
-+        );
-+        hits.push(Hit::new(row, Target::Row(row_id)));
-+        cy += rh + gap;
-+    }
++    // TAA and FXAA, side by side: the game keeps them exclusive.
++    let half = (inner_w - 8.0) * 0.5;
++    let taa = [inner_x, cy, half, row_h];
++    let fxaa = [inner_x + half + 8.0, cy, half, row_h];
++    draw_aa_chip(ui, theme, taa, alpha, "TAA", g.taa);
++    draw_aa_chip(ui, theme, fxaa, alpha, "FXAA", g.fxaa);
++    hits.push(Hit::new(taa, Target::Row(Row::Taa)));
++    hits.push(Hit::new(fxaa, Target::Row(Row::Fxaa)));
++    cy += row_h + gap;
 +
 +    // The pacing mode: the game reads it from its file, this panel only says what it is.
-+    if !compact {
-+        let row = [inner_x, cy, inner_w, rh];
-+        draw_row_plate(ui, theme, row, alpha);
-+        draw_row_text(
-+            ui,
-+            theme,
-+            row,
-+            alpha,
-+            "Pacing",
-+            pacing_label(g.pacing),
-+            12.0,
-+        );
-+        cy += rh + gap;
-+    }
++    let row = [inner_x, cy, inner_w, row_h];
++    draw_row_plate(ui, theme, row, alpha);
++    row_label(ui, theme, row, alpha, "Pacing", None, 12.0);
++    row_value(ui, theme, row, alpha, pacing_label(g.pacing), 12.0);
 +
 +    // Back to launcher.
-+    let back = [inner_x, cy, inner_w, rh];
++    let back = [inner_x, back_y, inner_w, back_h];
 +    ui.rounded(
 +        back[0],
 +        back[1],
@@ -10132,7 +10789,7 @@ index 0000000..7e8c10d
 +    ui.icon(
 +        Icon::ArrowLeft,
 +        back[0] + 12.0,
-+        back[1] + (rh - 16.0) * 0.5,
++        back[1] + (back_h - 16.0) * 0.5,
 +        16.0,
 +        color::with_alpha(theme.text_primary, alpha),
 +    );
@@ -10141,27 +10798,34 @@ index 0000000..7e8c10d
 +        Face::Medium,
 +        13.0,
 +        back[0] + 36.0,
-+        back[1] + (rh - 13.0 * 1.45) * 0.5,
++        back[1] + (back_h - 13.0 * 1.45) * 0.5,
 +        color::with_alpha(theme.text_primary, alpha),
 +        &label,
 +    );
 +    hits.push(Hit::new(back, Target::Row(Row::Launcher)));
-+    cy += rh;
 +
-+    // A save that did not reach the game's file, in the panel where the player can see it.
-+    if let Some(message) = error
-+        && cy + 18.0 <= y + full_h - 6.0
-+    {
-+        let line = ui.fit_text(Face::Regular, 11.0, message, inner_w);
-+        ui.text(
-+            Face::Regular,
-+            11.0,
-+            inner_x,
-+            cy + 4.0,
-+            color::with_alpha(theme.danger, alpha),
-+            &line,
-+        );
-+    }
++    // The diagnostics line at the foot: the present thread and the surface, when the renderer's
++    // block tells them, and the way a save that did not reach the game's file reads.
++    let (line, tone) = match error {
++        Some(message) => (message.to_owned(), theme.danger),
++        None => (
++            format!(
++                "present thread: {} · surface: {}",
++                present_thread(reason),
++                surface_state(reason)
++            ),
++            theme.text_muted,
++        ),
++    };
++    let line = ui.fit_text(Face::Regular, 9.0, &line, inner_w);
++    ui.text(
++        Face::Regular,
++        9.0,
++        inner_x,
++        diag_y,
++        color::with_alpha(tone, alpha),
++        &line,
++    );
 +}
 +
 +fn draw_row_plate(ui: &mut Ui, theme: &ResolvedTheme, row: [f32; 4], alpha: f32) {
@@ -10175,38 +10839,111 @@ index 0000000..7e8c10d
 +    );
 +}
 +
-+/// A row's label on the left and its value on the right of the control: `reserve` dp are kept
-+/// clear for the switch or the two step buttons.
-+fn draw_row_text(
++/// A row's label on the left, with a small line under it when the row has more to say.
++fn row_label(
 +    ui: &mut Ui,
 +    theme: &ResolvedTheme,
 +    row: [f32; 4],
 +    alpha: f32,
 +    label: &str,
++    hint: Option<(&str, u32)>,
++    reserve: f32,
++) {
++    let [x, y, w, h] = row;
++    let room = (w - 20.0 - reserve).max(36.0);
++    let fitted = ui.fit_text(Face::Medium, 12.5, label, room);
++    let ty = if hint.is_some() {
++        y + 6.0
++    } else {
++        y + (h - 12.5 * 1.45) * 0.5
++    };
++    ui.text(
++        Face::Medium,
++        12.5,
++        x + 10.0,
++        ty,
++        color::with_alpha(theme.text_primary, alpha),
++        &fitted,
++    );
++    if let Some((hint, tone)) = hint {
++        let fitted = ui.fit_text(Face::Regular, 9.0, hint, room);
++        ui.text(
++            Face::Regular,
++            9.0,
++            x + 10.0,
++            y + h - 14.0,
++            color::with_alpha(tone, alpha),
++            &fitted,
++        );
++    }
++}
++
++/// A row's value on the right of its label: `reserve` dp stay clear for the switch or the two
++/// step buttons.
++fn row_value(
++    ui: &mut Ui,
++    theme: &ResolvedTheme,
++    row: [f32; 4],
++    alpha: f32,
 +    value: &str,
 +    reserve: f32,
 +) {
 +    let [x, y, w, h] = row;
-+    // The value first: the label takes what the value and the control leave.
-+    let value = ui.fit_text(Face::Regular, 12.0, value, 96.0_f32.min(w * 0.40));
-+    let value_w = ui.measure(Face::Regular, 12.0, &value);
-+    let label_room = (w - reserve - 24.0 - value_w).max(48.0);
-+    let label = ui.fit_text(Face::Medium, 13.0, label, label_room);
-+    ui.text(
-+        Face::Medium,
-+        13.0,
-+        x + 12.0,
-+        y + (h - 13.0 * 1.45) * 0.5,
-+        color::with_alpha(theme.text_primary, alpha),
-+        &label,
-+    );
++    let room = (w - reserve - 16.0).max(24.0);
++    let fitted = ui.fit_text(Face::Regular, 11.5, value, room);
++    let value_w = ui.measure(Face::Regular, 11.5, &fitted);
 +    ui.text(
 +        Face::Regular,
-+        12.0,
++        11.5,
 +        x + w - reserve - value_w,
-+        y + (h - 12.0 * 1.45) * 0.5,
++        y + (h - 11.5 * 1.45) * 0.5,
 +        color::with_alpha(theme.text_muted, alpha),
-+        &value,
++        &fitted,
++    );
++}
++
++/// One of the anti-aliasing chips: lit while it is the one the game uses.
++fn draw_aa_chip(
++    ui: &mut Ui,
++    theme: &ResolvedTheme,
++    rect: [f32; 4],
++    alpha: f32,
++    label: &str,
++    on: bool,
++) {
++    let [x, y, w, h] = rect;
++    ui.rounded(
++        x,
++        y,
++        w,
++        h,
++        14.0,
++        color::with_alpha(if on { theme.accent } else { theme.surface }, 0.8 * alpha),
++    );
++    ui.border(
++        x,
++        y,
++        w,
++        h,
++        14.0,
++        color::with_alpha(if on { theme.accent } else { theme.border }, 0.85 * alpha),
++    );
++    let fitted = ui.fit_text(Face::Medium, 12.0, label, w - 16.0);
++    let text_w = ui.measure(Face::Medium, 12.0, &fitted);
++    ui.text(
++        Face::Medium,
++        12.0,
++        x + (w - text_w) * 0.5,
++        y + (h - 12.0 * 1.45) * 0.5,
++        color::with_alpha(
++            if on {
++                theme.on_accent
++            } else {
++                theme.text_muted
++            },
++            alpha,
++        ),
++        &fitted,
 +    );
 +}
 +
@@ -11862,10 +12599,10 @@ index 0000000..a07062b
 +}
 diff --git a/crates/horizon-client/src/i18n_zh.rs b/crates/horizon-client/src/i18n_zh.rs
 new file mode 100644
-index 0000000..52ed609
+index 0000000..835f0d9
 --- /dev/null
 +++ b/crates/horizon-client/src/i18n_zh.rs
-@@ -0,0 +1,3349 @@
+@@ -0,0 +1,3524 @@
 +//! 中文界面映射：英文原文 -> 简体中文。
 +//! 由渲染层唯一汇聚点 Ui::text_line 调用；未命中则原样返回。
 +//!
@@ -11882,6 +12619,7 @@ index 0000000..52ed609
 +static ZH: &[(&str, &str)] = &[
 +    ("  [Protected Default]", "  [受保护的默认]"),
 +    (" (Protected Default)", "（受保护的默认）"),
++    (" (experimental)", "（实验性）"),
 +    (" Renderer switched to Vulkan.", " 渲染器已切换到 Vulkan。"),
 +    (
 +        " controls/controls/mcpe/default.json (Protected Default)",
@@ -11970,6 +12708,7 @@ index 0000000..52ed609
 +    ("About", "关于"),
 +    ("About Project", "关于项目"),
 +    ("Accent", "强调色"),
++    ("Accent colour", "强调色"),
 +    (
 +        "Access to internal engine storage (.local) is restricted.",
 +        "禁止访问引擎内部存储（.local）。",
@@ -11998,6 +12737,10 @@ index 0000000..52ed609
 +        "让启动器适配手机 DPI。触控或文字偏大偏小时可调整。",
 +    ),
 +    ("Add", "添加"),
++    (
++        "Add a middle colour between the two stops",
++        "在两个色标之间加中间色",
++    ),
 +    ("Add account", "添加账户"),
 +    ("Add button", "添加按钮"),
 +    ("Add profile", "添加档案"),
@@ -12046,6 +12789,7 @@ index 0000000..52ed609
 +        "Animated block textures, view bobbing, FOV transitions & menu motion",
 +        "方块动画贴图、视角摇晃、FOV 过渡与菜单动效",
 +    ),
++    ("Animated textures and view bobbing", "动画纹理与视角晃动"),
 +    ("Anti-aliasing", "抗锯齿"),
 +    ("Appearance", "外观"),
 +    (
@@ -12113,8 +12857,14 @@ index 0000000..52ed609
 +    ("Back", "返回"),
 +    ("Back to accounts", "返回账户列表"),
 +    ("Back to launcher", "返回启动器"),
++    (
++        "Back to the default palette, colours and stops",
++        "恢复默认配色、颜色与色标",
++    ),
 +    ("Back to the profiles", "返回档案列表"),
++    ("Backdrop", "背景"),
 +    ("Background", "背景"),
++    ("Background colour", "背景色"),
 +    (
 +        "Background worldgen and chunk meshing worker limit",
 +        "后台世界生成与区块网格化线程上限",
@@ -12157,6 +12907,10 @@ index 0000000..52ed609
 +        "Bind 1 mouse/action (clears key)",
 +        "绑定 1 个鼠标/动作（清除按键）",
 +    ),
++    (
++        "Bindings, sensitivity and vibration are in the game's Controls screen",
++        "按键、灵敏度和震动在游戏的「控制」界面里",
++    ),
 +    ("Blocked", "已停用"),
 +    ("Bring them over", "迁移过来"),
 +    ("Browser", "浏览"),
@@ -12169,6 +12923,11 @@ index 0000000..52ed609
 +        "Built-in profile root folders cannot be renamed.",
 +        "内置档案根目录无法重命名。",
 +    ),
++    ("Bundled", "内置"),
++    (
++        "Bundled with Starling and managed by the launcher; it is only used to prepare the game's files",
++        "随 Starling 内置、由启动器管理；只用于准备游戏文件",
++    ),
 +    ("Button Safe Zone", "按键安全区"),
 +    (
 +        "Button margins from the current window edges",
@@ -12180,6 +12939,7 @@ index 0000000..52ed609
 +        "按键大小、左右手与行为",
 +    ),
 +    ("Buttons", "按键"),
++    ("Buttons, highlights and switches", "按钮、高亮与开关"),
 +    (
 +        "Buttons, sizing, handedness & behavior",
 +        "按键、尺寸、左右手与行为",
@@ -12194,6 +12954,8 @@ index 0000000..52ed609
 +    ("CLASSIC HUD", "经典 HUD"),
 +    ("CONTINUE", "继续"),
 +    ("CONTROL MODE", "控制模式"),
++    ("CONTROL PRESETS", "控制预设"),
++    ("CONTROLLERS", "手柄"),
 +    ("CUSTOM ACCENT COLOR", "自定义强调色"),
 +    (
 +        "CUSTOM GRADIENT DIRECTION & COLOR STOPS",
@@ -12237,6 +12999,11 @@ index 0000000..52ed609
 +    (
 +        "Captures frame-time and chunk-build telemetry during Play (up to 30 min)",
 +        "游戏中采集帧时间与区块构建遥测（最多 30 分钟）",
++    ),
++    ("Card colour", "卡片颜色"),
++    (
++        "Catalogue order — the sources send no dates",
++        "目录顺序 — 来源不提供日期",
 +    ),
 +    (
 +        "Ceiling for generation and meshing workers, not all app threads. Lower values can reduce CPU contention but slow loading. Applies on next Play.",
@@ -12292,8 +13059,13 @@ index 0000000..52ed609
 +    ),
 +    ("Chunk worker limit", "区块工作线程上限"),
 +    ("Chunk worker thread ceiling", "区块工作线程上限"),
++    ("Chunks that tick around you", "身边参与刻的区块"),
 +    ("Classic", "经典"),
 +    ("Classic (4px Arms)", "经典（4 像素手臂）"),
++    (
++        "Classic sidebar, or the ZL2 top bar and dock",
++        "经典侧栏，或 ZL2 顶栏与 dock",
++    ),
 +    (
 +        "Cleans a scaled-down picture; turns FXAA off",
 +        "让缩小后的画面更干净；会关闭 FXAA",
@@ -12315,6 +13087,7 @@ index 0000000..52ed609
 +        "Cloud profile synchronized. Local overrides are kept separate.",
 +        "云端档案已同步，本地覆盖保持独立。",
 +    ),
++    ("Clouds", "云"),
 +    (
 +        "Code copied. Paste it on the Microsoft page.",
 +        "代码已复制，请粘贴到 Microsoft 页面。",
@@ -12348,6 +13121,7 @@ index 0000000..52ed609
 +    ("Control Hub Button", "控制中心按钮"),
 +    ("Control Mode", "控制模式"),
 +    ("Control Presets", "控制预设"),
++    ("Controller & key mapping", "手柄与按键映射"),
 +    ("Controls", "控制"),
 +    ("Controls & HUD Layout", "控制与 HUD 布局"),
 +    ("Copied", "已复制"),
@@ -12479,6 +13253,7 @@ index 0000000..52ed609
 +    ),
 +    ("Dark", "深色"),
 +    ("Dark bronze with radiant amber", "暗青铜配耀眼琥珀"),
++    ("Dark or light surface palette", "深色或浅色界面配色"),
 +    ("Data packs", "数据包"),
 +    ("Daylight Frost", "日光霜白"),
 +    (
@@ -12724,6 +13499,7 @@ index 0000000..52ed609
 +    ("FRAME GENERATION", "帧生成"),
 +    ("FRAME TELEMETRY & WORLD STORAGE", "帧遥测与世界存储"),
 +    ("FSR 3.1 frame interpolation", "FSR 3.1 帧插值"),
++    ("FSR 3.1 · with post", "FSR 3.1 · 含后处理"),
 +    ("FXAA", "快速抗锯齿"),
 +    ("FXAA (fast anti-aliasing)", "FXAA（快速抗锯齿）"),
 +    ("FXAA is off while it is on", "开启期间 FXAA 关闭"),
@@ -12739,12 +13515,14 @@ index 0000000..52ed609
 +        "快速瞄准、虚拟鼠标与控制",
 +    ),
 +    ("Fast ›", "快 ›"),
++    ("Fast, Fancy or Fabulous", "快、精细或极佳"),
 +    (
 +        "Features (first 8): Not available",
 +        "特性（前 8 项）：不可用",
 +    ),
 +    ("Feedback, gameplay & shortcuts", "反馈、玩法与快捷键"),
 +    ("Field of View (FOV)", "视野（FOV）"),
++    ("Field of view", "视场角"),
 +    ("File", "文件"),
 +    ("File Manager", "文件管理"),
 +    (
@@ -12766,6 +13544,7 @@ index 0000000..52ed609
 +        "First launch downloads about 670 MB of game files",
 +        "首次启动需下载约 670 MB 游戏文件",
 +    ),
++    ("First stop of the backdrop", "背景的第一个色标"),
 +    ("Fit to screen", "适应屏幕"),
 +    ("Fits more rows on screen", "单屏显示更多行"),
 +    ("Fixed", "固定"),
@@ -12791,6 +13570,8 @@ index 0000000..52ed609
 +        "Frame Generation on: one made frame between each two real ones. Turn it off if fast camera moves ghost.",
 +        "帧生成已开启：每两帧真实画面插一帧。快速转视角出现拖影就关掉。",
 +    ),
++    ("Frame ceiling for gameplay", "游戏内帧率上限"),
++    ("Frame gen floor", "插帧帧率下限"),
 +    ("Frame generation", "帧生成"),
 +    (
 +        "Frame generation (FSR 3.1), its safety rules, resolution scale and TAA / FXAA",
@@ -12804,6 +13585,15 @@ index 0000000..52ed609
 +    (
 +        "Frame generation runs, but above 100% it costs frames for little smoothness.",
 +        "帧生成在运行，但超过 100% 时用帧数换来的顺滑很有限。",
++    ),
++    ("Frame generation with shader packs", "光影包下的帧生成"),
++    (
++        "Frame generation with shader packs: off.",
++        "光影包下的帧生成：已关闭。",
++    ),
++    (
++        "Frame generation with shader packs: on (experimental). Camera cuts reset its history sooner.",
++        "光影包下的帧生成：开启（实验性）。镜头切换会更早重置历史帧。",
 +    ),
 +    (
 +        "Frame generation, resolution and anti-aliasing",
@@ -12827,6 +13617,7 @@ index 0000000..52ed609
 +        "GLES-on-Vulkan translation; this build cannot attach it.",
 +        "GLES 转 Vulkan 转换层；此版本无法挂载。",
 +    ),
++    ("GRAPHICS", "画面"),
 +    ("GRAPHICS & DISPLAY PIPELINE", "画面与显示管线"),
 +    ("Game", "游戏"),
 +    ("Game files", "游戏文件"),
@@ -12839,6 +13630,8 @@ index 0000000..52ed609
 +        "游戏内容距当前窗口边缘的边距",
 +    ),
 +    ("Game preparation cancelled.", "游戏准备已取消。"),
++    ("Gamepad", "手柄"),
++    ("Gamepads are read by the game itself", "手柄由游戏自身读取"),
 +    ("Gameplay Vibration", "游戏内震动"),
 +    ("Gameplay vibration: OFF", "游戏内震动：关"),
 +    ("Gameplay vibration: ON", "游戏内震动：开"),
@@ -12853,10 +13646,15 @@ index 0000000..52ed609
 +    ("GoyControl Control Presets", "GoyControl 控制预设"),
 +    ("Gradient", "渐变"),
 +    ("Gradient BG", "渐变背景"),
++    ("Gradient direction", "渐变方向"),
++    ("Gradient end", "渐变终点"),
++    ("Gradient mid", "渐变中间色"),
++    ("Gradient start", "渐变起点"),
 +    ("Graphics & Display", "画面与显示"),
 +    ("Graphics & Frame Generation", "画面与插帧"),
 +    ("Graphics API for the next start", "下次启动使用的图形 API"),
 +    ("Graphics Quality Preset", "画质预设"),
++    ("Graphics preset", "画质预设"),
 +    ("Grid size", "网格大小"),
 +    ("Gyroscope Aiming", "陀螺仪瞄准"),
 +    ("Gyroscope Sensitivity", "陀螺仪灵敏度"),
@@ -12880,6 +13678,7 @@ index 0000000..52ed609
 +        "HDR output is off: nothing there stops frame generation.",
 +        "HDR 已关闭：不会因此停用帧生成。",
 +    ),
++    ("HDR output is on", "HDR 输出已开启"),
 +    (
 +        "HDR output is on: while it shows, the game stops frame generation.",
 +        "HDR 已开启：HDR 显示期间游戏会停用帧生成。",
@@ -12963,6 +13762,7 @@ index 0000000..52ed609
 +        "Horizon 会运行能从你下载的模组中移植的部分。",
 +    ),
 +    ("Horizon sidebar and brand bar", "Horizon 侧边栏与品牌栏"),
++    ("Horizon's post passes are on", "Horizon 的后处理已开启"),
 +    (
 +        "Horizon's shader packs are on Horizon's registry: pick Horizon.",
 +        "Horizon 的光影包在 Horizon 源中：请选择 Horizon。",
@@ -12970,11 +13770,16 @@ index 0000000..52ed609
 +    ("Horizontal Button Margin", "按键水平边距"),
 +    ("Horizontal Menu Margin", "菜单水平边距"),
 +    ("Horizontal Safe Margin", "水平安全边距"),
++    ("Horizontal camera angle", "水平视角"),
 +    (
 +        "Horizontal camera view angle in degrees",
 +        "水平视野角度（度）",
 +    ),
 +    ("Hotter than the sun!", "比太阳还烫！"),
++    (
++        "How much of the world the game keeps around you",
++        "游戏在你周围保留多大的世界",
++    ),
 +    ("IN-GAME", "游戏内"),
 +    (
 +        "IN-GAME GRAPHICS, DISTANCES & MOTION",
@@ -13026,6 +13831,7 @@ index 0000000..52ed609
 +        "当前配置下，游戏可能会停用帧生成。",
 +    ),
 +    ("In-Game Animations", "游戏内动画"),
++    ("In-game animations", "游戏内动画"),
 +    (
 +        "In-game animations disabled (static textures, instant FOV/menus, no view bobbing).",
 +        "已关闭游戏内动画（静态贴图、视场与菜单瞬变、无视角晃动）。",
@@ -13045,6 +13851,7 @@ index 0000000..52ed609
 +        "Independent MCPE presets stored in controls/mcpe/. Default is protected.",
 +        "独立的 MCPE 预设，存放于 controls/mcpe/。默认项受保护。",
 +    ),
++    ("Input", "输入"),
 +    ("Input host mode", "输入宿主模式"),
 +    ("Input mode", "输入方式"),
 +    ("Inspect logs & device summary", "查看日志与设备概况"),
@@ -13086,6 +13893,7 @@ index 0000000..52ed609
 +        "Java is needed to prepare the game files on this device.",
 +        "需要 Java 才能在本机准备游戏文件。",
 +    ),
++    ("Java runtime", "Java 运行时"),
 +    ("Joystick & Analog Base Inspector", "摇杆与模拟基座检查器"),
 +    ("Joystick & aim cro...", "摇杆 + 瞄准…"),
 +    ("Joystick & aim crosshair", "摇杆 + 瞄准准星"),
@@ -13125,6 +13933,7 @@ index 0000000..52ed609
 +    ("Landscape (reversed)", "横向（反向）"),
 +    ("Landscape (sensor)", "横向（重力感应）"),
 +    ("Larger buttons, cards and text", "按钮、卡片和文字更大"),
++    ("Last stop of the backdrop", "背景的最后一个色标"),
 +    (
 +        "Latch sprint on a single tap instead of holding the sprint button",
 +        "点按一次即可锁定疾跑，无需长按疾跑键",
@@ -13149,9 +13958,14 @@ index 0000000..52ed609
 +        "启动器动画已关闭（页面与弹窗瞬时切换）。",
 +    ),
 +    ("Launcher animations enabled.", "启动器动画已开启。"),
++    ("Launcher layout", "启动器布局"),
 +    ("Launcher worker stopped", "启动器线程已停止"),
 +    ("Layer", "图层"),
 +    ("Layout", "布局"),
++    (
++        "Layout presets, copies and JSON export",
++        "布局预设、副本与 JSON 导出",
++    ),
 +    ("Left → Right", "从左到右"),
 +    ("Left-Handed HUD Mirroring", "左手 HUD 镜像"),
 +    ("Left-Handed Layout", "左手布局"),
@@ -13214,6 +14028,7 @@ index 0000000..52ed609
 +        "Manage Ely.by Cloud Skin on Website",
 +        "在网站管理 Ely.by 云端皮肤",
 +    ),
++    ("Manage presets", "管理预设"),
 +    (
 +        "Manage saves, resource packs and mods in Android Files",
 +        "在系统「文件」中管理存档、资源包与模组",
@@ -13246,6 +14061,7 @@ index 0000000..52ed609
 +        "最高帧率：不限帧、关垂直同步。",
 +    ),
 +    ("Max Framerate Ceiling", "最大帧率上限"),
++    ("Max framerate", "最高帧率"),
 +    (
 +        "Maximum touch comfort on high-DPI phones",
 +        "高 DPI 手机上触控最舒适",
@@ -13277,6 +14093,12 @@ index 0000000..52ed609
 +    ("Microsoft · Not connected", "Microsoft · 未连接"),
 +    ("Mid (Off)", "中间（关）"),
 +    ("Mid Stop", "中间色标"),
++    (
++        "Middle stop (three-stop is off)",
++        "中间色标（三段渐变已关闭）",
++    ),
++    ("Middle stop of the backdrop", "背景的中间色标"),
++    ("Middle stop position", "中间色标位置"),
 +    ("Minecraft Video", "Minecraft 视频"),
 +    (
 +        "Minecraft download interrupted: DNS could not resolve the download host. Check your connection, VPN or Private DNS, then retry Download. Completed files are kept.",
@@ -13301,6 +14123,7 @@ index 0000000..52ed609
 +    ("Mode:", "模式："),
 +    ("Modpacks", "整合包"),
 +    ("Mods", "模组"),
++    ("Most downloaded", "下载最多"),
 +    ("Mouse & Actions", "鼠标与动作"),
 +    (
 +        "Mouse mode uses a physical keyboard. Touch mode keeps the Android keyboard.",
@@ -13469,6 +14292,10 @@ index 0000000..52ed609
 +    ),
 +    ("One made frame per real frame", "每帧真实画面插一帧"),
 +    (
++        "One solid colour, or a gradient of two or three",
++        "单一纯色，或两三色渐变",
++    ),
++    (
 +        "One tap: Balanced (default), Power saver (60 FPS cap, cooler) or Max FPS (uncapped). Fine-tune below",
 +        "一键切换：均衡（默认）、省电（60 FPS 上限，更凉）或最高帧率（不限帧）。可在下方微调",
 +    ),
@@ -13580,6 +14407,7 @@ index 0000000..52ed609
 +        "把日志与设备信息打包成本地 ZIP，便于排查",
 +    ),
 +    ("Packs", "资源包"),
++    ("Panels, rows and plates", "面板、行与底板"),
 +    ("Partly", "部分可用"),
 +    ("Pass-Thru: OFF", "穿透：关"),
 +    ("Pass-Thru: ON", "穿透：开"),
@@ -13618,6 +14446,10 @@ index 0000000..52ed609
 +        "选择 Vulkan、兼容模式、OpenGL ES，或已安装的自定义 Vulkan 驱动",
 +    ),
 +    ("Pick the folder again", "重新选择文件夹"),
++    (
++        "Pick, copy, rename, export or import a control layout",
++        "选择、复制、重命名、导出或导入控制布局",
++    ),
 +    ("Pictures", "图片"),
 +    ("Play", "开始游戏"),
 +    ("Play Minecraft 26.3", "游玩 Minecraft 26.3"),
@@ -13653,10 +14485,12 @@ index 0000000..52ed609
 +    ("Preparing the game", "正在准备游戏"),
 +    ("Preparing worlds and registries", "正在准备世界与注册表"),
 +    ("Preset Vis for All", "全部预设可见性"),
++    ("Preset themes", "预设主题"),
 +    (
 +        "Preset themes, custom solid/accent colors, multi-stop gradients & light/dark mode",
 +        "预设主题、自定义纯色/强调色、多段渐变与浅色/深色模式",
 +    ),
++    ("Preset, sky and frame ceiling", "预设、天空与帧率上限"),
 +    ("Preset: Default", "预设：默认"),
 +    (
 +        "Press Import .hmod to download this HTTPS link",
@@ -13782,6 +14616,7 @@ index 0000000..52ed609
 +    ("Rename", "重命名"),
 +    ("Rename File or Folder", "重命名文件或文件夹"),
 +    ("Render Distance", "渲染距离"),
++    ("Render distance", "渲染距离"),
 +    ("Renderer diagnostics", "渲染器诊断"),
 +    ("Renderers & drivers", "渲染器与驱动"),
 +    (
@@ -13815,6 +14650,7 @@ index 0000000..52ed609
 +        "Reset in-game vs in-menu visibility flags for active system",
 +        "重置当前系统的游戏内/菜单内可见性标志",
 +    ),
++    ("Reset theme", "重置主题"),
 +    (
 +        "Reset to Default Appearance Locally",
 +        "恢复默认外观（仅本地）",
@@ -13978,6 +14814,10 @@ index 0000000..52ed609
 +        "光影文件夹不能是符号链接",
 +    ),
 +    (
++        "Shader pack selected: experimental frame generation under its post pass.",
++        "已选光影包：在其后处理下实验性插帧。",
++    ),
++    (
 +        "Shader pack selected: it can stop frame generation.",
 +        "已选光影包：可能停用帧生成。",
 +    ),
@@ -13986,7 +14826,15 @@ index 0000000..52ed609
 +        "已选光影包：其后处理可能停用帧生成。",
 +    ),
 +    ("Shader packs", "光影包"),
++    (
++        "Shader packs draw their own post pass;",
++        "光影包会自行绘制后处理；",
++    ),
 +    ("Shaders", "光影"),
++    (
++        "Shaders draw their own post-processing; with this on, frame generation keeps running and fast camera turns may smear slightly.",
++        "光影会自行绘制后处理；开启后帧生成继续运行，快速转视角可能轻微拖影。",
++    ),
 +    ("Share", "分享"),
 +    ("Share latest ZIP", "分享最新的 ZIP"),
 +    (
@@ -14040,6 +14888,7 @@ index 0000000..52ed609
 +        "简化密集树叶并改变其外观；下次游玩时生效",
 +    ),
 +    ("Simulation Distance", "模拟距离"),
++    ("Simulation distance", "模拟距离"),
 +    ("Singleplayer / Tap to set", "单人游戏 / 点击设置"),
 +    ("Size", "大小"),
 +    ("Sizing", "尺寸"),
@@ -14048,13 +14897,16 @@ index 0000000..52ed609
 +    ("Skins & Capes", "皮肤与披风"),
 +    ("Skins & Capes Studio", "皮肤与披风工作室"),
 +    ("Skip", "跳过"),
++    ("Sky clouds", "天空云层"),
 +    ("Slim (3px Arms)", "纤细（3 像素手臂）"),
 +    (
 +        "Small screens retain a usable menu size.",
 +        "小屏幕上菜单仍保持可用尺寸。",
 +    ),
++    ("Smooth lighting", "平滑光照"),
 +    ("Snap", "吸附"),
 +    ("Snap to Grid", "对齐网格"),
++    ("Softer block light", "更柔和的方块光照"),
 +    ("Solar Gold", "太阳金"),
 +    ("Solid", "纯色"),
 +    ("Solid BG", "纯色背景"),
@@ -14165,6 +15017,7 @@ index 0000000..52ed609
 +        "Tap switch to toggle VSync, or cycle Clouds in in-game video options",
 +        "点开关切换垂直同步，或在游戏内视频选项中切换云",
 +    ),
++    ("Target FPS", "目标帧率"),
 +    (
 +        "Target path is not a valid directory.",
 +        "目标路径不是有效目录。",
@@ -14185,6 +15038,7 @@ index 0000000..52ed609
 +    ),
 +    ("The game files are ready.", "游戏文件已就绪。"),
 +    ("The game's own rules", "游戏自身的规则"),
++    ("The page behind every card", "每张卡片背后的页面底色"),
 +    ("The request is not valid.", "请求无效。"),
 +    (
 +        "The selected account changed. Open the gallery again.",
@@ -14256,6 +15110,7 @@ index 0000000..52ed609
 +        "This takes a few minutes. Keep Starling open.",
 +        "需要几分钟，请保持 Starling 打开。",
 +    ),
++    ("Three-stop gradient", "三段渐变"),
 +    (
 +        "Tilt device for fine camera and bow aiming",
 +        "倾斜设备进行精细视角与弓箭瞄准",
@@ -14318,12 +15173,14 @@ index 0000000..52ed609
 +    ("UI vibration: ON", "界面震动：开"),
 +    ("UI vibration: 关", "界面震动：关"),
 +    ("Unassigned", "未分配"),
++    ("Under shaders", "光影下插帧"),
 +    ("Undo", "撤销"),
 +    (
 +        "Unexpected Microsoft sign-in URL.",
 +        "Microsoft 登录地址异常。",
 +    ),
 +    ("Unknown", "未知"),
++    ("Unlimited", "不限"),
 +    ("Unlimited ›", "不限 ›"),
 +    ("Unpacking Java.", "正在解压 Java。"),
 +    ("Unpacking verified files", "正在解压已校验文件"),
@@ -14402,6 +15259,7 @@ index 0000000..52ed609
 +    ("Virtual Mouse Button", "虚拟鼠标按钮"),
 +    ("Virtual Mouse Speed", "虚拟鼠标速度"),
 +    ("Visibility", "可见性"),
++    ("Visible chunk radius", "可见区块半径"),
 +    (
 +        "Visible chunk radius (6–8 chunks recommended on Mali-G52 with shaders)",
 +        "可见区块半径（Mali-G52 开光影时建议 6–8 区块）",
@@ -14420,6 +15278,7 @@ index 0000000..52ed609
 +        "Vulkan, OpenGL ES and custom drivers. Next launch.",
 +        "Vulkan、OpenGL ES 与自定义驱动。下次启动生效。",
 +    ),
++    ("WORLD", "世界"),
 +    (
 +        "Waiting for Android file picker...",
 +        "等待 Android 文件选择器…",
@@ -14431,6 +15290,7 @@ index 0000000..52ed609
 +    ("Wardrobe", "衣柜"),
 +    ("Warning", "警告"),
 +    ("What should open after setup?", "设置完成后打开什么？"),
++    ("Where the third colour sits", "第三个颜色的位置"),
 +    ("Width", "宽度"),
 +    ("Will run", "会运行"),
 +    ("Will stop", "会停用"),
@@ -14442,6 +15302,7 @@ index 0000000..52ed609
 +        "Windows 11 pointer; auto-shows when MCPE controls are hidden",
 +        "Windows 11 指针；隐藏 MCPE 控件时自动显示",
 +    ),
++    ("With shader packs (experimental)", "光影包下（实验性）"),
 +    ("Woodland moss with emerald mint", "林地苔藓配翡翠薄荷绿"),
 +    ("Working…", "处理中…"),
 +    ("Works", "可用"),
@@ -14489,20 +15350,54 @@ index 0000000..52ed609
 +        "零延迟触控管线已启用。",
 +    ),
 +    ("Zoom", "缩放"),
++    (
++        "a launcher page panicked; the classic shell is used from now on",
++        "启动器页面出错，之后改用经典外壳",
++    ),
++    ("a menu is blurring the frame", "菜单正在模糊画面"),
++    (
++        "a shader pack is drawing post passes",
++        "光影包正在绘制后处理",
++    ),
 +    ("an unknown version", "未知版本"),
 +    ("defaults", "默认值"),
 +    ("done", "已完成"),
 +    ("downloading", "下载中"),
 +    ("frame generation off", "帧生成已关闭"),
++    (
++        "frame generation still runs, but fast turns may smear.",
++        "帧生成仍会运行，但快速转视角可能出现拖影。",
++    ),
 +    ("handedness", "左右手"),
 +    ("installed & enabled", "已安装并启用"),
++    ("made frames running", "生成帧运行中"),
++    (
++        "made frames running with post passes",
++        "生成帧在开启后处理时运行",
++    ),
 +    ("not approved by Mojang", "未经 Mojang 批准"),
 +    ("onClick Col (Cycle)", "点击颜色（循环）"),
 +    ("onToggle Col (Cycle)", "切换颜色（循环）"),
++    (
++        "paused: the present thread is resting after a failure",
++        "已暂停：呈现线程在失败后休息",
++    ),
 +    ("preparing", "准备中"),
 +    ("running", "运行中"),
 +    ("setup_failure", "安装失败"),
 +    ("suspended", "已挂起"),
++    ("takes effect next world", "下次进入世界生效"),
++    (
++        "the frame is not the 8-bit one it needs",
++        "当前帧不是所需的 8 位帧",
++    ),
++    (
++        "the in-game sidebar panicked; it stays closed",
++        "游戏内侧栏出错，已保持关闭",
++    ),
++    ("the surface cannot be copied into", "无法复制到该绘制表面"),
++    ("the surface is not Fifo", "绘制表面不是 Fifo 模式"),
++    ("the title screen", "标题界面"),
 +    ("unknown", "未知"),
 +    ("← Back", "← 返回"),
 +    (
@@ -15073,6 +15968,10 @@ index 0000000..52ed609
 +    ),
 +    ("Saved {} preset '{}'.", "已保存 {} 预设「{}」。"),
 +    ("Saving input mode: {e}", "保存输入方式失败：{e}"),
++    (
++        "Screen rate → made frames need ≥{needed} fps.",
++        "屏幕刷新率 → 生成帧需要 ≥{needed} fps。",
++    ),
 +    ("Screenshot {}", "截图 {}"),
 +    (
 +        "Selected {} preset '{}' ({}).",
@@ -15110,13 +16009,41 @@ index 0000000..52ed609
 +        "Target: /{target_rel} (Slashes and '..' are rejected)",
 +        "目标：/{target_rel}（斜杠与「..」会被拒绝）",
 +    ),
++    ("The mod registry answered", "模组仓库返回"),
 +    (
 +        "The prepared game files did not load: {failure}",
 +        "已准备的游戏文件加载失败：{failure}",
 +    ),
 +    ("Updated {} preset '{}'.", "已更新 {} 预设「{}」。"),
 +    ("World drawn at {bw}x{bh}", "世界实际渲染 {bw}x{bh}"),
++    (
++        "Your cap 120 → made frames need ≥{needed} fps.",
++        "上限 120 → 生成帧需要 ≥{needed} fps。",
++    ),
++    (
++        "Your cap 60 → made frames need ≥{needed} fps.",
++        "上限 60 → 生成帧需要 ≥{needed} fps。",
++    ),
++    (
++        "Your cap {max_fps} → made frames need ≥{needed} fps.",
++        "上限 {max_fps} → 生成帧需要 ≥{needed} fps。",
++    ),
 +    ("by {}", "作者：{}"),
++    ("fps", "帧"),
++    (
++        "held: the real frames are under the floor",
++        "已暂停：真实帧率低于下限",
++    ),
++    ("made frames: {:.0}%{}", "生成帧：{:.0}%{}"),
++    ("now {:.0} fps", "当前 {:.0} fps"),
++    (
++        "on, but the game is not making frames (shader pack, HDR or menu)",
++        "已开启，但游戏没有生成帧（光影包 / HDR / 菜单模糊）",
++    ),
++    (
++        "present thread: {} · surface: {}",
++        "呈现线程：{} · 绘制表面：{}",
++    ),
 +    ("{:.0} fps drawn", "{:.0} fps 已绘制"),
 +    ("{detail} · Current", "{detail} · 当前"),
 +    ("{hz} Hz", "{hz} Hz"),
@@ -15191,21 +16118,6 @@ index 0000000..52ed609
 +    ),
 +    ("{}v{}  •  MC {}  ({})", "{}v{}  •  MC {}（{}）"),
 +    ("● Shape: {} ⌄", "● 形状：{} ⌄"),
-+    // —— 游戏内侧栏 / 渲染器页状态 ——
-+    (
-+        "on, but the game is not making frames (shader pack, HDR or menu)",
-+        "已开启，但游戏没有生成帧（光影包 / HDR / 菜单模糊）",
-+    ),
-+    (
-+        "held: the real frames are under the floor",
-+        "已暂停：真实帧率低于下限",
-+    ),
-+    ("frame generation off", "帧生成已关闭"),
-+    ("fps", "帧"),
-+    ("The mod registry answered", "模组仓库返回"),
-+    ("Account", "账户"),
-+    ("Renderers & drivers", "渲染器与驱动"),
-+    ("Graphics & Frame Generation", "画面与插帧"),
 +];
 +
 +#[inline]
