@@ -949,7 +949,7 @@ index 8b4f811..c8a1a60 100644
      }
      fn exiting(&mut self, _events: &ActiveEventLoop) {}
 diff --git a/crates/horizon-client/src/ha_launcher/launcher_pages.rs b/crates/horizon-client/src/ha_launcher/launcher_pages.rs
-index 40ab831..5031eae 100644
+index 40ab831..5473077 100644
 --- a/crates/horizon-client/src/ha_launcher/launcher_pages.rs
 +++ b/crates/horizon-client/src/ha_launcher/launcher_pages.rs
 @@ -14,6 +14,12 @@ use winit::{
@@ -1294,7 +1294,7 @@ index 40ab831..5031eae 100644
  #[allow(clippy::too_many_arguments)]
  fn draw_setting_card(
      ui: &mut Ui,
-@@ -561,19 +854,58 @@ fn draw_setting_card(
+@@ -561,19 +854,54 @@ fn draw_setting_card(
      title: &str,
      subtitle: &str,
      right_control: SettingControl<'_>,
@@ -1307,12 +1307,8 @@ index 40ab831..5031eae 100644
 -        ui.rounded(x + 12.0, y + 13.0, 34.0, 34.0, 11.0, my3_accent_soft());
 -        ui.icon(icon, x + 20.0, y + 21.0, 18.0, my3_accent());
 +        if zl2 {
-+            // ZL2's section header is a title bar, not a card row: 14 dp Medium text with no
-+            // icon block and no outline, and the value (renderer, profile, health) as an
-+            // optional count chip on the right. It keeps 12 dp of air above and below inside the
-+            // row's 72 dp slot, so the list's pitch stays uniform.
-+            let bar = [x, y + 12.0, w, (h - 24.0).max(24.0)];
-+            ui.rounded(bar[0], bar[1], bar[2], bar[3], 16.0, my3_surface());
++            // ZL2's section label is a plain band above its group card: 14 dp Medium text, no
++            // plate, with the value (renderer, profile, health) as an optional chip at the right.
 +            let chip_w = (ui.measure(Face::Medium, 11.0, badge) + 26.0).clamp(0.0, 136.0);
 +            let chip_space = if badge.is_empty() { 0.0 } else { chip_w + 16.0 };
 +            let text_max = (w - 32.0 - chip_space).max(80.0);
@@ -1321,19 +1317,19 @@ index 40ab831..5031eae 100644
 +                Face::Medium,
 +                14.0,
 +                x + 16.0,
-+                bar[1] + (bar[3] - 14.0 * 1.45) * 0.5,
-+                my3_text(),
++                y + (56.0 - 14.0 * 1.45) * 0.5,
++                my3_muted(),
 +                &fitted_title,
 +            );
 +            if !badge.is_empty() {
 +                let chip_x = x + w - chip_w - 16.0;
-+                let chip_y = bar[1] + (bar[3] - 24.0) * 0.5;
-+                ui.rounded(chip_x, chip_y, chip_w, 24.0, 12.0, my3_surface_high());
++                let chip_y = y + (56.0 - 24.0) * 0.5;
++                ui.rounded(chip_x, chip_y, chip_w, 24.0, 12.0, my3_accent_soft());
 +                ui.centered_fit(
 +                    Face::Medium,
 +                    11.0,
 +                    [chip_x + 8.0, chip_y, chip_w - 16.0, 24.0],
-+                    my3_muted(),
++                    my3_accent(),
 +                    badge,
 +                );
 +            }
@@ -1358,7 +1354,7 @@ index 40ab831..5031eae 100644
              my3_accent(),
              &fitted_title,
          );
-@@ -582,7 +914,7 @@ fn draw_setting_card(
+@@ -582,7 +910,7 @@ fn draw_setting_card(
              Face::Regular,
              11.5,
              x + 56.0,
@@ -1367,7 +1363,7 @@ index 40ab831..5031eae 100644
              my3_muted(),
              &fitted_sub,
          );
-@@ -607,59 +939,73 @@ fn draw_setting_card(
+@@ -607,59 +935,77 @@ fn draw_setting_card(
              | SettingControl::Button(_, _, true)
              | SettingControl::TextField { active: true, .. }
      );
@@ -1383,7 +1379,11 @@ index 40ab831..5031eae 100644
 +        my3_card_bg()
 +    };
 +    if zl2 {
-+        zl2_group_card(ui, [x, y, w, h], group_pos, fill);
++        // The group's card is drawn once by `draw_zl2_settings_rows`; a row only adds the 1 dp
++        // rule that separates it from its neighbour inside that card.
++        if !matches!(group_pos, GroupPos::Last | GroupPos::Single) {
++            ui.rounded(x, y + h, w, 1.0, 0.5, color::with_alpha(my3_border(), 0.55));
++        }
 +    } else {
 +        ui.rounded(x, y, w, h, 18.0, fill);
          if is_active_card {
@@ -1414,13 +1414,13 @@ index 40ab831..5031eae 100644
  
 -    let text_max = (w - 236.0).max(90.0);
 -    let fitted_title = ui.fit_text(Face::SemiBold, 15.0, title, text_max);
-+    // A 72 dp ZL2 row centers its two text lines (14 dp title over an 11 dp subtitle at 70 %)
-+    // and keeps 16 dp clear for the control on the right; `fit_text` cuts each to one line. The
-+    // classic row is 58 dp with a 15/12.5 pair.
++    // A 72 dp ZL2 row centers a 15 dp title over a 12.5 dp subtitle and keeps 16 dp clear for
++    // the control on the right; `fit_text` cuts each to one line. The classic row is 58 dp with
++    // a 15/12.5 pair at its own offsets.
 +    let right_pad = if zl2 { 16.0 } else { 14.0 };
-+    let title_size = if zl2 { 14.0 } else { 15.0 };
-+    let sub_size = if zl2 { 11.0 } else { 12.5 };
-+    let title_y = if zl2 { y + 16.0 } else { y + 10.0 };
++    let title_size = 15.0;
++    let sub_size = 12.5;
++    let title_y = if zl2 { y + 14.0 } else { y + 10.0 };
 +    let sub_y = if zl2 { y + 38.0 } else { y + 32.0 };
 +    let text_max = if zl2 {
 +        (w - 224.0).max(90.0)
@@ -1533,7 +1533,7 @@ index 40ab831..5031eae 100644
          self.renderer = Some(r);
          self.gui = Some(gui);
          result
-@@ -1144,168 +1507,187 @@ impl Launcher {
+@@ -1144,172 +1507,191 @@ impl Launcher {
              None
          };
          let (w, h) = (ui.w, ui.h);
@@ -1776,8 +1776,14 @@ index 40ab831..5031eae 100644
              self.targets
 -                .push(([nx, ny, nw, nav_h], Action::Page(*page)));
 +                .push(([pill_x, pill_y, pill_w, pill_h], Action::Account));
-+        }
-+
+         }
+ 
+-        // ---- Main Content Area (with smooth slide transition offset) ----
+-        let content_x = sidebar_w + 22.0;
+-        let content_w = (w - content_x - 22.0).max(160.0);
+-        let compact = content_w < 430.0;
+-        let page = self.catalog.page;
+-        let slide_y = self.anim.page_slide;
 +        // ---- Left Vertical Navigation Rail + Smooth Gliding Active Pill ----
 +        let sidebar_w = if w < 560.0 { 136.0 } else { 184.0 };
 +        if zl2 {
@@ -1812,7 +1818,10 @@ index 40ab831..5031eae 100644
 +                has_any_modal,
 +                self.catalog.sections,
 +            );
-+
+ 
+-        // When any catalog item (Mod, Pack, Shader) is downloading/installing, take the entire
+-        // middle screen to show the MY3 downloading view with Speed, ETA, and Steps.
+-        if let Some((source_id, _)) = self
 +            // Draw gliding MY3 active indicator pill
 +            ui.rounded(
 +                10.0,
@@ -1848,21 +1857,22 @@ index 40ab831..5031eae 100644
 +                self.targets
 +                    .push(([nx, ny, nw, nav_h], Action::Page(*page)));
 +            }
-         }
- 
-         // ---- Main Content Area (with smooth slide transition offset) ----
--        let content_x = sidebar_w + 22.0;
--        let content_w = (w - content_x - 22.0).max(160.0);
++        }
++
++        // ---- Main Content Area (with smooth slide transition offset) ----
 +        let content_x = if zl2 { 16.0 } else { sidebar_w + 22.0 };
 +        let content_w = (w - content_x - if zl2 { 16.0 } else { 22.0 }).max(160.0);
-         let compact = content_w < 430.0;
-         let page = self.catalog.page;
--        let slide_y = self.anim.page_slide;
++        let compact = content_w < 430.0;
++        let page = self.catalog.page;
 +        // ZL2 pages start settled: the old 18 dp slide made every sub-page begin low for a frame.
 +        let slide_y = if zl2 { 0.0 } else { self.anim.page_slide };
- 
-         // When any catalog item (Mod, Pack, Shader) is downloading/installing, take the entire
-         // middle screen to show the MY3 downloading view with Speed, ETA, and Steps.
++
++        // When any catalog item (Mod, Pack, Shader) is downloading/installing, take the entire
++        // middle screen to show the MY3 downloading view with Speed, ETA, and Steps.
++        if let Some((source_id, _)) = self
+             .catalog
+             .downloading
+             .as_ref()
 @@ -1432,6 +1814,8 @@ impl Launcher {
                      Action::PauseInstall,
                      Action::CancelInstall,
@@ -2618,12 +2628,10 @@ index 40ab831..5031eae 100644
                      ui.rounded(
                          btn_rect[0],
                          btn_rect[1],
-@@ -1916,25 +2668,32 @@ impl Launcher {
-                     );
-                 }
+@@ -1918,23 +2670,30 @@ impl Launcher {
              }
--
--            ui.set_clip(None);
+ 
+             ui.set_clip(None);
 -            let pager_y = h - 42.0;
 -            button(
 -                &mut ui,
@@ -2641,8 +2649,6 @@ index 40ab831..5031eae 100644
 -                Action::Next,
 -                false,
 -            );
-+
-+            ui.set_clip(None);
 +            if !zl2_row {
 +                let pager_y = h - 42.0;
 +                button(
@@ -2670,7 +2676,7 @@ index 40ab831..5031eae 100644
          } else if page == Page::Installed {
              self.draw_installed(&mut ui, content_x, content_w, h, compact, slide_y);
          } else {
-@@ -1983,13 +2742,23 @@ impl Launcher {
+@@ -1983,18 +2742,28 @@ impl Launcher {
          if self.login.visible {
              self.list_targets.clear();
              self.list_view = None;
@@ -2681,6 +2687,11 @@ index 40ab831..5031eae 100644
 -                self.catalog.editing,
 -                self.anim.modal_anim,
 -            );
+-        }
+-        if let Some(chooser) = &mut self.chooser {
+-            chooser.draw(&mut ui, &mut self.targets, self.anim.modal_anim);
+-            self.list_targets = chooser.navigation(ui.w);
+-            self.list_view = Some(chooser.viewport(ui.h));
 +            if zl2 {
 +                // ZL2 shows accounts as a page, not the full-screen modal.
 +                if let Some(action) = self.draw_zl2_account(&mut ui, w, h) {
@@ -2698,9 +2709,14 @@ index 40ab831..5031eae 100644
 +                    self.anim.modal_anim,
 +                );
 +            }
++        }
++        if let Some(chooser) = &mut self.chooser {
++            chooser.draw(&mut ui, &mut self.targets, self.anim.modal_anim);
++            self.list_targets = chooser.navigation(ui.w);
++            self.list_view = Some(chooser.viewport(ui.h));
          }
-         if let Some(chooser) = &mut self.chooser {
-             chooser.draw(&mut ui, &mut self.targets, self.anim.modal_anim);
+         if let Some([top, bottom, maximum]) = self.list_view
+             && maximum > 0.0
 @@ -2177,6 +2946,41 @@ impl Launcher {
                  crate::ha_launcher::client::hud::rgba(255, 255, 255, 36),
              );
@@ -2819,16 +2835,6 @@ index 40ab831..5031eae 100644
 -                    content_x + 22.0,
 -                    y + 15.0,
 -                    20.0,
--                    if item.enabled {
--                        my3_accent()
--                    } else {
--                        my3_muted()
--                    },
--                );
--                ui.centered_fit(
--                    Face::SemiBold,
--                    8.0,
--                    [content_x + 11.0, y + 36.0, 42.0, 14.0],
 +                    content_x + if zl2 { 21.0 } else { 22.0 },
 +                    y + if zl2 { 23.0 } else { 15.0 },
 +                    if zl2 { 16.0 } else { 20.0 },
@@ -2837,8 +2843,18 @@ index 40ab831..5031eae 100644
                      } else {
                          my3_muted()
                      },
--                    item.badge,
                  );
+-                ui.centered_fit(
+-                    Face::SemiBold,
+-                    8.0,
+-                    [content_x + 11.0, y + 36.0, 42.0, 14.0],
+-                    if item.enabled {
+-                        my3_accent()
+-                    } else {
+-                        my3_muted()
+-                    },
+-                    item.badge,
+-                );
 +                if !zl2 {
 +                    ui.centered_fit(
 +                        Face::SemiBold,
@@ -2887,65 +2903,10 @@ index 40ab831..5031eae 100644
                  }
                  button(
                      ui,
-@@ -3751,33 +4573,616 @@ impl Launcher {
-             &fit_err,
+@@ -3780,6 +4602,688 @@ impl Launcher {
          );
+     }
  
--        // Bottom Action Buttons: Close | Open Reports | Export ZIP
--        let btn_y = my + mh - 46.0;
--        let bw3 = (gw - 16.0) / 3.0;
--        button(
--            ui,
--            &mut self.targets,
--            [gx, btn_y, bw3, 36.0],
--            "Close",
--            Action::CloseDiagnosticsSummary,
--            false,
--        );
--        button(
--            ui,
--            &mut self.targets,
--            [gx + bw3 + 8.0, btn_y, bw3, 36.0],
--            "Open Reports",
--            Action::OpenReportsFolder,
--            false,
--        );
--        button(
--            ui,
--            &mut self.targets,
--            [gx + (bw3 + 8.0) * 2.0, btn_y, bw3, 36.0],
--            "Export ZIP",
--            Action::ExportDiagnostics,
--            true,
-+        // Bottom Action Buttons: Close | Open Reports | Export ZIP
-+        let btn_y = my + mh - 46.0;
-+        let bw3 = (gw - 16.0) / 3.0;
-+        button(
-+            ui,
-+            &mut self.targets,
-+            [gx, btn_y, bw3, 36.0],
-+            "Close",
-+            Action::CloseDiagnosticsSummary,
-+            false,
-+        );
-+        button(
-+            ui,
-+            &mut self.targets,
-+            [gx + bw3 + 8.0, btn_y, bw3, 36.0],
-+            "Open Reports",
-+            Action::OpenReportsFolder,
-+            false,
-+        );
-+        button(
-+            ui,
-+            &mut self.targets,
-+            [gx + (bw3 + 8.0) * 2.0, btn_y, bw3, 36.0],
-+            "Export ZIP",
-+            Action::ExportDiagnostics,
-+            true,
-+        );
-+    }
-+
 +    /// ZL2's settings rail, drawn inside a settings page: 88 dp wide, starting 8 dp in and 12 dp
 +    /// under the page header, items 8 dp apart, and two 40 %-wide hairlines at 40 % alpha that
 +    /// split the list into display / setup / system. The selected item is an `accent_soft` plate.
@@ -2960,17 +2921,17 @@ index 40ab831..5031eae 100644
 +        bottom: f32,
 +        cat: SettingsCategory,
 +    ) {
-+        const RAIL_W: f32 = 88.0;
++        const RAIL_W: f32 = 96.0;
 +        const START: f32 = 8.0;
-+        const ITEM_H: f32 = 52.0;
-+        const ITEM_GAP: f32 = 8.0;
-+        /// The two hairlines: after the first item (display) and after diagnostics (system).
++        const ITEM_H: f32 = 64.0;
++        const ITEM_GAP: f32 = 6.0;
++        /// The two hairlines: after Video and after Diagnostics, as ZL2 groups its list.
 +        const DIVIDERS: [usize; 2] = [0, 5];
 +
-+        let items: [(Icon, &str, Action, Option<SettingsCategory>); 7] = [
++        let items: [(Icon, &'static str, Action, Option<SettingsCategory>); 7] = [
 +            (
 +                Icon::Monitor,
-+                "Display",
++                "Video",
 +                Action::SettingsCat(SettingsCategory::Video),
 +                Some(SettingsCategory::Video),
 +            ),
@@ -2994,7 +2955,7 @@ index 40ab831..5031eae 100644
 +            ),
 +            (
 +                Icon::Flask,
-+                "Experiments",
++                "Experimental",
 +                Action::SettingsCat(SettingsCategory::Experimental),
 +                Some(SettingsCategory::Experimental),
 +            ),
@@ -3019,18 +2980,18 @@ index 40ab831..5031eae 100644
 +                }
 +                ui.icon(
 +                    icon,
-+                    item_x + (item_w - 20.0) * 0.5,
-+                    y + 9.0,
-+                    20.0,
++                    item_x + (item_w - 24.0) * 0.5,
++                    y + 10.0,
++                    24.0,
 +                    if selected { my3_accent() } else { my3_muted() },
 +                );
-+                let fitted = ui.fit_text(Face::Medium, 9.5, label, item_w - 6.0);
-+                let text_w = ui.measure(Face::Medium, 9.5, &fitted);
++                let fitted = ui.fit_text(Face::Medium, 12.0, label, item_w - 6.0);
++                let text_w = ui.measure(Face::Medium, 12.0, &fitted);
 +                ui.text(
 +                    Face::Medium,
-+                    9.5,
++                    12.0,
 +                    item_x + ((item_w - text_w) * 0.5).max(3.0),
-+                    y + 32.0,
++                    y + 38.0,
 +                    if selected { my3_accent() } else { my3_muted() },
 +                    &fitted,
 +                );
@@ -3039,16 +3000,115 @@ index 40ab831..5031eae 100644
 +                if DIVIDERS.contains(&i) {
 +                    ui.rounded(
 +                        x + RAIL_W * 0.3,
-+                        y + 5.0,
++                        y + 4.0,
 +                        RAIL_W * 0.4,
 +                        1.0,
 +                        0.5,
 +                        color::with_alpha(my3_border(), 0.4),
 +                    );
-+                    y += 13.0;
++                    y += 12.0;
 +                }
 +            }
 +        });
++    }
++
++    /// Where each ZL2 settings row sits in its list: section headers are 56 dp plain bands with
++    /// an 8 dp gap under them, rows are 72 dp inside one card per group with a 1 dp divider
++    /// between two neighbours, and two groups are 8 dp apart. The returned height is the scroll
++    /// extent.
++    fn zl2_settings_layout(rows: &[(&str, &str, SettingControl<'_>)]) -> (Vec<f32>, f32) {
++        let groups = group_positions(rows);
++        let mut ys = Vec::with_capacity(rows.len());
++        let mut y = 0.0;
++        for (i, (_, _, ctrl)) in rows.iter().enumerate() {
++            ys.push(y);
++            if matches!(ctrl, SettingControl::SectionHeader(..)) {
++                y += 56.0 + 8.0;
++                continue;
++            }
++            let last = matches!(groups[i], GroupPos::Last | GroupPos::Single);
++            y += 72.0 + if last { 8.0 } else { 1.0 };
++        }
++        (ys, y)
++    }
++
++    /// The scroll extent of a ZL2 settings list.
++    fn zl2_settings_total(rows: &[(&str, &str, SettingControl<'_>)]) -> f32 {
++        Self::zl2_settings_layout(rows).1
++    }
++
++    /// Draws a ZL2 settings list: one 28 dp card per group, the rows inside it divided by a
++    /// 1 dp rule, and the section headers as plain text above their group. `start` is where the
++    /// list begins under `list_top` (Controls keeps its hero picker above it).
++    fn draw_zl2_settings_rows<'a>(
++        &mut self,
++        ui: &mut Ui,
++        x: f32,
++        w: f32,
++        list_top: f32,
++        list_bottom: f32,
++        start: f32,
++        rows: impl IntoIterator<Item = (&'a str, &'a str, SettingControl<'a>)>,
++    ) {
++        let rows: Vec<(&'a str, &'a str, SettingControl<'a>)> = rows.into_iter().collect();
++        let (ys, _) = Self::zl2_settings_layout(&rows);
++        let groups = group_positions(&rows);
++
++        ui.clipped(
++            [
++                x - 2.0,
++                list_top,
++                w + 4.0,
++                (list_bottom - list_top).max(1.0),
++            ],
++            |ui| {
++                // The card behind each run of rows, before any row draws its text.
++                let mut i = 0;
++                while i < rows.len() {
++                    if matches!(rows[i].2, SettingControl::SectionHeader(..)) {
++                        i += 1;
++                        continue;
++                    }
++                    let first = i;
++                    let mut last = i;
++                    while i + 1 < rows.len()
++                        && !matches!(rows[i + 1].2, SettingControl::SectionHeader(..))
++                        && !matches!(groups[i], GroupPos::Last | GroupPos::Single)
++                    {
++                        i += 1;
++                        last = i;
++                    }
++                    let top = list_top + start + ys[first] - self.catalog.scroll;
++                    let height = ys[last] + 72.0 - ys[first];
++                    if top + height >= list_top && top <= list_bottom {
++                        ui.rounded(x, top, w, height, 28.0, my3_card_bg());
++                    }
++                    i += 1;
++                }
++
++                for (index, (title, sub, ctrl)) in rows.into_iter().enumerate() {
++                    let header = matches!(ctrl, SettingControl::SectionHeader(..));
++                    let y = list_top + start + ys[index] - self.catalog.scroll;
++                    let h = if header { 56.0 } else { 72.0 };
++                    if y + h < list_top || y > list_bottom {
++                        continue;
++                    }
++                    draw_setting_card(
++                        ui,
++                        &mut self.targets,
++                        &mut self.list_targets,
++                        x,
++                        y,
++                        w,
++                        h,
++                        title,
++                        sub,
++                        ctrl,
++                        groups[index],
++                    );
++                }
++            },
++        );
 +    }
 +
 +    /// ZL2's section title bar: pure 14 dp Medium text on a 48 dp plate inside the 72 dp slot a
@@ -3525,17 +3585,28 @@ index 40ab831..5031eae 100644
 +                );
 +                self.list_targets.push((reset_rect, Action::ResetTheme));
 +            },
-         );
++        );
 +        ui.set_clip(None);
-     }
- 
++    }
++
      /// Revamped Settings tab matching `45062.jpg` with 2-column MY3 category cards
-@@ -3794,10 +5199,11 @@ impl Launcher {
+     /// and dedicated sub-pages for Video, Launcher, Controls, Experimental, and Diagnostics.
+     #[allow(clippy::too_many_arguments)]
+@@ -3793,11 +5297,18 @@ impl Launcher {
+         slide_y: f32,
          ime_top_dp: Option<f32>,
      ) {
-         let cat = self.catalog.settings_category;
+-        let cat = self.catalog.settings_category;
+-        if cat == SettingsCategory::Overview {
 +        let zl2 = crate::ha_launcher::ui_skin::zl2();
-         if cat == SettingsCategory::Overview {
++        // ZL2 has no category grid: entering Settings opens the first page, and the rail is the
++        // only way between pages. The classic shell keeps the six-card overview.
++        let cat = if zl2 && self.catalog.settings_category == SettingsCategory::Overview {
++            SettingsCategory::Video
++        } else {
++            self.catalog.settings_category
++        };
++        if cat == SettingsCategory::Overview && !zl2 {
              ui.text(
                  Face::SemiBold,
 -                20.0,
@@ -3543,7 +3614,7 @@ index 40ab831..5031eae 100644
                  content_x,
                  62.0 + slide_y,
                  my3_text(),
-@@ -3846,7 +5252,9 @@ impl Launcher {
+@@ -3846,7 +5357,9 @@ impl Launcher {
              let grid_top = 98.0 + slide_y;
              let gap_x = 14.0;
              let gap_y = 12.0;
@@ -3554,7 +3625,7 @@ index 40ab831..5031eae 100644
              let card_w = if cols == 2 {
                  (content_w - gap_x) * 0.5
              } else {
-@@ -3861,35 +5269,60 @@ impl Launcher {
+@@ -3861,35 +5374,60 @@ impl Launcher {
                  let cy = grid_top + row as f32 * (card_h + gap_y);
                  let rect = [cx, cy, card_w, card_h];
  
@@ -3633,7 +3704,7 @@ index 40ab831..5031eae 100644
                      text_x,
                      text_block_y,
                      my3_text(),
-@@ -3897,9 +5330,9 @@ impl Launcher {
+@@ -3897,9 +5435,9 @@ impl Launcher {
                  );
                  ui.text(
                      Face::Regular,
@@ -3645,7 +3716,7 @@ index 40ab831..5031eae 100644
                      my3_muted(),
                      &fitted_sub,
                  );
-@@ -3911,46 +5344,107 @@ impl Launcher {
+@@ -3911,46 +5449,97 @@ impl Launcher {
          }
  
          // Sub-category Header Bar with hierarchical Back button
@@ -3679,18 +3750,8 @@ index 40ab831..5031eae 100644
 -            &fitted_cat,
 -        );
 +        if zl2 {
-+            // ZL2's sub-pages open on a 40 dp round back button with a 26 dp headline beside it,
-+            // and whatever the page currently runs on trailing it.
-+            let back = [content_x, header_y, 40.0, 40.0];
-+            ui.rounded(back[0], back[1], back[2], back[3], 20.0, my3_surface_high());
-+            ui.icon(
-+                Icon::ArrowLeft,
-+                back[0] + 11.0,
-+                back[1] + 11.0,
-+                18.0,
-+                my3_text(),
-+            );
-+            self.targets.push((back, Action::SettingsCat(back_cat)));
++            // ZL2 has no back button: the settings rail is the navigation, so the page opens
++            // straight on its 26 dp headline and whatever the page currently runs on.
 +            let note = match cat {
 +                SettingsCategory::Video => self.catalog.config.renderer.label(),
 +                SettingsCategory::Launcher | SettingsCategory::Theme => {
@@ -3700,12 +3761,12 @@ index 40ab831..5031eae 100644
 +            };
 +            let note_w = ui.measure(Face::Regular, 11.5, note);
 +            let note_gap = if note.is_empty() { 0.0 } else { 12.0 };
-+            let headline_max = (content_w - 60.0 - note_w - note_gap).max(80.0);
++            let headline_max = (content_w - 8.0 - note_w - note_gap).max(80.0);
 +            let fitted_cat = ui.fit_text(Face::SemiBold, 26.0, cat.title(), headline_max);
 +            ui.text(
 +                Face::SemiBold,
 +                26.0,
-+                content_x + 52.0,
++                content_x,
 +                header_y + 4.0,
 +                my3_text(),
 +                &fitted_cat,
@@ -3766,8 +3827,8 @@ index 40ab831..5031eae 100644
 +            self.draw_settings_rail(ui, content_x, list_top, list_bottom, cat);
 +            // Never wider than the page itself, even on a window narrower than the rail plus a
 +            // readable column: `content_x` would otherwise push the controls off-screen.
-+            let cw = (content_w - 88.0).max(120.0).min(content_w);
-+            (content_x + 88.0, cw)
++            let cw = (content_w - 96.0).max(120.0).min(content_w);
++            (content_x + 96.0, cw)
 +        } else {
 +            (content_x, content_w)
 +        };
@@ -3784,7 +3845,7 @@ index 40ab831..5031eae 100644
  
          match cat {
              SettingsCategory::Video => {
-@@ -3983,8 +5477,20 @@ impl Launcher {
+@@ -3983,8 +5572,23 @@ impl Launcher {
                      _ => "Fancy ›",
                  };
                  let game_anim_off = c.disable_game_animations || touch_cfg.disable_game_animations;
@@ -3796,6 +3857,9 @@ index 40ab831..5031eae 100644
 +                    "Balanced ›"
 +                };
  
++                // Cloned so the rows below borrow a local, not `self`: the ZL2 list is drawn
++                // with `&mut self` (its group cards and hit targets).
++                let render_scale_text = self.catalog.render_scale_text.clone();
                  let mut rows = vec![
 +                    (
 +                        "Performance preset",
@@ -3805,7 +3869,7 @@ index 40ab831..5031eae 100644
                      (
                          "DISPLAY, RESOLUTION & RENDERER PIPELINE",
                          "Hardware GPU backend, 3D resolution scale, refresh rate & display geometry",
-@@ -3995,6 +5501,11 @@ impl Launcher {
+@@ -3995,13 +5599,18 @@ impl Launcher {
                          "Hardware GPU driver pipeline used when launching Minecraft",
                          SettingControl::Button(&renderer_str, Action::Renderer, true),
                      ),
@@ -3817,7 +3881,15 @@ index 40ab831..5031eae 100644
                      (
                          "Client resolution scale",
                          "3D framebuffer resolution percentage (also adjustable live in-game via Floating Menu)",
-@@ -4030,6 +5541,11 @@ impl Launcher {
+                         if self.catalog.editing == Some("render_scale") {
+                             SettingControl::TextField {
+                                 label: "SCALE %",
+-                                value: &self.catalog.render_scale_text,
++                                value: &render_scale_text,
+                                 hint: "25 - 200%",
+                                 active: true,
+                                 action: Action::Field("render_scale"),
+@@ -4030,6 +5639,11 @@ impl Launcher {
                          "Chunk visibility, simulation radius, FOV, framerate & animation controls",
                          SettingControl::SectionHeader("Minecraft Video", Icon::Shaders),
                      ),
@@ -3829,7 +3901,7 @@ index 40ab831..5031eae 100644
                      (
                          "Render Distance",
                          "Visible chunk radius (6–8 chunks recommended on Mali-G52 with shaders)",
-@@ -4060,6 +5576,11 @@ impl Launcher {
+@@ -4060,6 +5674,11 @@ impl Launcher {
                              plus_action: Action::FovDelta(5.0),
                          },
                      ),
@@ -3841,23 +3913,80 @@ index 40ab831..5031eae 100644
                      (
                          "Graphics Quality Preset",
                          "Cycle between Fast, Fancy and Fabulous rendering modes",
-@@ -4100,6 +5621,7 @@ impl Launcher {
+@@ -4094,34 +5713,58 @@ impl Launcher {
+                 self.list_view = Some([list_top, list_bottom, max_scroll]);
+                 let _ = clouds_str;
+ 
++                let list_h = if zl2 {
++                    Self::zl2_settings_total(&rows)
++                } else {
++                    rows.len() as f32 * step_y
++                };
++                let max_scroll = (extra_ime + list_h - (list_bottom - list_top)).max(0.0);
++                self.catalog.scroll = self.catalog.scroll.clamp(0.0, max_scroll);
++                self.list_view = Some([list_top, list_bottom, max_scroll]);
++
+                 ui.set_clip(Some([
+                     content_x - 2.0,
+                     list_top,
                      content_w + 4.0,
                      (list_bottom - list_top).max(1.0),
                  ]));
-+                let groups = group_positions(&rows);
-                 for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
-                     let y = list_top + i as f32 * step_y - self.catalog.scroll;
-                     if y + card_h < list_top || y > list_bottom {
-@@ -4116,6 +5638,7 @@ impl Launcher {
-                         title,
-                         sub,
-                         ctrl,
-+                        groups[i],
+-                for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
+-                    let y = list_top + i as f32 * step_y - self.catalog.scroll;
+-                    if y + card_h < list_top || y > list_bottom {
+-                        continue;
+-                    }
+-                    draw_setting_card(
++                if zl2 {
++                    self.draw_zl2_settings_rows(
+                         ui,
+-                        &mut self.targets,
+-                        &mut self.list_targets,
+                         content_x,
+-                        y,
+                         content_w,
+-                        card_h,
+-                        title,
+-                        sub,
+-                        ctrl,
++                        list_top,
++                        list_bottom,
++                        0.0,
++                        rows,
                      );
++                } else {
++                    let groups = group_positions(&rows);
++                    for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
++                        let y = list_top + i as f32 * step_y - self.catalog.scroll;
++                        if y + card_h < list_top || y > list_bottom {
++                            continue;
++                        }
++                        draw_setting_card(
++                            ui,
++                            &mut self.targets,
++                            &mut self.list_targets,
++                            content_x,
++                            y,
++                            content_w,
++                            card_h,
++                            title,
++                            sub,
++                            ctrl,
++                            groups[i],
++                        );
++                    }
                  }
                  ui.set_clip(None);
-@@ -4158,6 +5681,7 @@ impl Launcher {
+             }
+             SettingsCategory::Launcher => {
+-                let c = &self.catalog.config;
++                // Owned copy: the rows keep field references, and the ZL2 list needs `&mut self`.
++                let c = self.catalog.config.clone();
+                 let count = 13;
+                 let extra_ime = if ime_top_dp.is_some() { 180.0 } else { 0.0 };
+                 let max_scroll =
+@@ -4158,6 +5801,7 @@ impl Launcher {
                      c.server.clone()
                  };
                  let game_anim_off = c.disable_game_animations || touch_cfg.disable_game_animations;
@@ -3865,20 +3994,69 @@ index 40ab831..5031eae 100644
  
                  let rows: [(&str, &str, SettingControl<'_>); 13] = [
                      (
-@@ -4246,6 +5770,7 @@ impl Launcher {
+@@ -4240,33 +5884,68 @@ impl Launcher {
+                     ),
+                 ];
+ 
++                let list_h = if zl2 {
++                    Self::zl2_settings_total(&rows)
++                } else {
++                    rows.len() as f32 * step_y
++                };
++                let max_scroll = (extra_ime + list_h - (list_bottom - list_top)).max(0.0);
++                self.catalog.scroll = self.catalog.scroll.clamp(0.0, max_scroll);
++                self.list_view = Some([list_top, list_bottom, max_scroll]);
++
+                 ui.set_clip(Some([
+                     content_x - 2.0,
+                     list_top,
                      content_w + 4.0,
                      (list_bottom - list_top).max(1.0),
                  ]));
-+                let groups = group_positions(&rows);
-                 for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
-                     let y = list_top + i as f32 * step_y - self.catalog.scroll;
-                     if y + card_h < list_top || y > list_bottom {
-@@ -4262,11 +5787,24 @@ impl Launcher {
-                         title,
-                         sub,
-                         ctrl,
-+                        groups[i],
+-                for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
+-                    let y = list_top + i as f32 * step_y - self.catalog.scroll;
+-                    if y + card_h < list_top || y > list_bottom {
+-                        continue;
+-                    }
+-                    draw_setting_card(
++                if zl2 {
++                    self.draw_zl2_settings_rows(
+                         ui,
+-                        &mut self.targets,
+-                        &mut self.list_targets,
+                         content_x,
+-                        y,
+                         content_w,
+-                        card_h,
+-                        title,
+-                        sub,
+-                        ctrl,
++                        list_top,
++                        list_bottom,
++                        0.0,
++                        rows,
                      );
++                } else {
++                    let groups = group_positions(&rows);
++                    for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
++                        let y = list_top + i as f32 * step_y - self.catalog.scroll;
++                        if y + card_h < list_top || y > list_bottom {
++                            continue;
++                        }
++                        draw_setting_card(
++                            ui,
++                            &mut self.targets,
++                            &mut self.list_targets,
++                            content_x,
++                            y,
++                            content_w,
++                            card_h,
++                            title,
++                            sub,
++                            ctrl,
++                            groups[i],
++                        );
++                    }
                  }
                  ui.set_clip(None);
              }
@@ -3898,7 +4076,7 @@ index 40ab831..5031eae 100644
                  use crate::ha_launcher::client::ui_theme::{
                      BackgroundMode, GradientDirection, THEME_ACCENT_SWATCHES,
                      THEME_BG_SWATCHES_DARK, THEME_BG_SWATCHES_LIGHT, ThemeAppearance, ThemePreset,
-@@ -4275,18 +5813,18 @@ impl Launcher {
+@@ -4275,18 +5954,18 @@ impl Launcher {
                  let theme_cfg = self.catalog.config.theme.clone();
                  let resolved = theme_cfg.resolve();
                  let total_h = if theme_cfg.background_mode == BackgroundMode::Gradient {
@@ -3922,7 +4100,7 @@ index 40ab831..5031eae 100644
                          }
                          _ => None,
                      };
-@@ -4309,6 +5847,76 @@ impl Launcher {
+@@ -4309,6 +5988,76 @@ impl Launcher {
                  ]));
                  let mut cy = list_top - self.catalog.scroll;
  
@@ -3999,7 +4177,7 @@ index 40ab831..5031eae 100644
                  // 1. Live Interactive Theme Preview Card (with smooth pulse on change)
                  let pulse = 0.985 + 0.015 * self.anim.theme_pulse;
                  let prev_h = 96.0;
-@@ -4402,7 +6010,50 @@ impl Launcher {
+@@ -4402,7 +6151,50 @@ impl Launcher {
                  cy += prev_h + 14.0;
  
                  // 2. Appearance Mode (Dark Mode vs Light Mode) & Background Mode (Solid vs Gradient)
@@ -4051,7 +4229,7 @@ index 40ab831..5031eae 100644
                      let half = (content_w - 10.0) * 0.5;
                      let quarter = (half - 6.0) * 0.5;
                      for (i, (lbl, mode, active)) in [
-@@ -4699,19 +6350,36 @@ impl Launcher {
+@@ -4699,19 +6491,36 @@ impl Launcher {
                  );
                  cy += 22.0;
                  if cy + 44.0 >= list_top && cy <= list_bottom {
@@ -4098,7 +4276,7 @@ index 40ab831..5031eae 100644
                      }
                  }
                  cy += 44.0;
-@@ -4800,11 +6468,6 @@ impl Launcher {
+@@ -4800,11 +6609,6 @@ impl Launcher {
                  ui.set_clip(None);
              }
              SettingsCategory::Controls => {
@@ -4110,69 +4288,236 @@ index 40ab831..5031eae 100644
                  let style = touch_cfg.control_style;
                  let is_mcpe = style == crate::ha_launcher::client::touch::ControlStyle::Mcpe;
                  let is_goy = style == crate::ha_launcher::client::touch::ControlStyle::GoyControl;
-@@ -5085,6 +6748,13 @@ impl Launcher {
+@@ -4836,6 +6640,9 @@ impl Launcher {
+                         "Customize GoyControl buttons, custom keys, toggle, swipe & pass-through"
+                     }
+                 };
++                // Cloned for the same reason: `SettingControl::TextField` holds `&str`.
++                let custom_profile_name = self.catalog.config.custom_profile_name.clone();
++                let custom_profile_desc = self.catalog.config.custom_profile_desc.clone();
+                 let preset_row_title = format!("{} Preset Selector", sys_name);
+                 let copy_title = format!("Copy {} Preset ('{}')", sys_name, touch_cfg.preset_name);
+                 let copy_btn_label = if self.catalog.editing == Some("profile_name")
+@@ -4911,7 +6718,7 @@ impl Launcher {
+                         if self.catalog.editing == Some("profile_name") {
+                             SettingControl::TextField {
+                                 label: "PRESET NAME",
+-                                value: &self.catalog.config.custom_profile_name,
++                                value: &custom_profile_name,
+                                 hint: "Enter preset name",
+                                 active: true,
+                                 action: Action::Field("profile_name"),
+@@ -4926,7 +6733,7 @@ impl Launcher {
+                         if self.catalog.editing == Some("profile_desc") {
+                             SettingControl::TextField {
+                                 label: "DESCRIPTION",
+-                                value: &self.catalog.config.custom_profile_desc,
++                                value: &custom_profile_desc,
+                                 hint: "Enter preset description",
+                                 active: true,
+                                 action: Action::Field("profile_desc"),
+@@ -5085,6 +6892,17 @@ impl Launcher {
                      ),
                  ];
  
 +                // The list's own length, not a hand-kept number: the old `count = 26` left the
 +                // 27th row below the last scrollable pixel, so it could never be reached.
-+                let max_scroll =
-+                    (74.0 + rows.len() as f32 * step_y - (list_bottom - list_top)).max(0.0);
++                let list_h = if zl2 {
++                    Self::zl2_settings_total(&rows)
++                } else {
++                    rows.len() as f32 * step_y
++                };
++                let max_scroll = (74.0 + list_h - (list_bottom - list_top)).max(0.0);
 +                self.catalog.scroll = self.catalog.scroll.clamp(0.0, max_scroll);
 +                self.list_view = Some([list_top, list_bottom, max_scroll]);
 +
                  ui.set_clip(Some([
                      content_x - 2.0,
                      list_top,
-@@ -5211,6 +6881,7 @@ impl Launcher {
+@@ -5211,23 +7029,37 @@ impl Launcher {
                      }
                  }
  
-+                let groups = group_positions(&rows);
-                 for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
-                     let y = list_top + 74.0 + i as f32 * step_y - self.catalog.scroll;
-                     if y + card_h < list_top || y > list_bottom {
-@@ -5227,6 +6898,7 @@ impl Launcher {
-                         title,
-                         sub,
-                         ctrl,
-+                        groups[i],
+-                for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
+-                    let y = list_top + 74.0 + i as f32 * step_y - self.catalog.scroll;
+-                    if y + card_h < list_top || y > list_bottom {
+-                        continue;
+-                    }
+-                    draw_setting_card(
++                if zl2 {
++                    self.draw_zl2_settings_rows(
+                         ui,
+-                        &mut self.targets,
+-                        &mut self.list_targets,
+                         content_x,
+-                        y,
+                         content_w,
+-                        card_h,
+-                        title,
+-                        sub,
+-                        ctrl,
++                        list_top,
++                        list_bottom,
++                        74.0,
++                        rows,
                      );
++                } else {
++                    let groups = group_positions(&rows);
++                    for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
++                        let y = list_top + 74.0 + i as f32 * step_y - self.catalog.scroll;
++                        if y + card_h < list_top || y > list_bottom {
++                            continue;
++                        }
++                        draw_setting_card(
++                            ui,
++                            &mut self.targets,
++                            &mut self.list_targets,
++                            content_x,
++                            y,
++                            content_w,
++                            card_h,
++                            title,
++                            sub,
++                            ctrl,
++                            groups[i],
++                        );
++                    }
                  }
                  ui.set_clip(None);
-@@ -5316,6 +6988,7 @@ impl Launcher {
+             }
+@@ -5310,29 +7142,52 @@ impl Launcher {
+                     ),
+                 ];
+ 
++                let list_h = if zl2 {
++                    Self::zl2_settings_total(&rows)
++                } else {
++                    rows.len() as f32 * step_y
++                };
++                let max_scroll = (0.0 + list_h - (list_bottom - list_top)).max(0.0);
++                self.catalog.scroll = self.catalog.scroll.clamp(0.0, max_scroll);
++                self.list_view = Some([list_top, list_bottom, max_scroll]);
++
+                 ui.set_clip(Some([
+                     content_x - 2.0,
+                     list_top,
                      content_w + 4.0,
                      (list_bottom - list_top).max(1.0),
                  ]));
-+                let groups = group_positions(&rows);
-                 for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
-                     let y = list_top + i as f32 * step_y - self.catalog.scroll;
-                     if y + card_h < list_top || y > list_bottom {
-@@ -5332,6 +7005,7 @@ impl Launcher {
-                         title,
-                         sub,
-                         ctrl,
-+                        groups[i],
+-                for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
+-                    let y = list_top + i as f32 * step_y - self.catalog.scroll;
+-                    if y + card_h < list_top || y > list_bottom {
+-                        continue;
+-                    }
+-                    draw_setting_card(
++                if zl2 {
++                    self.draw_zl2_settings_rows(
+                         ui,
+-                        &mut self.targets,
+-                        &mut self.list_targets,
+                         content_x,
+-                        y,
+                         content_w,
+-                        card_h,
+-                        title,
+-                        sub,
+-                        ctrl,
++                        list_top,
++                        list_bottom,
++                        0.0,
++                        rows,
                      );
++                } else {
++                    let groups = group_positions(&rows);
++                    for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
++                        let y = list_top + i as f32 * step_y - self.catalog.scroll;
++                        if y + card_h < list_top || y > list_bottom {
++                            continue;
++                        }
++                        draw_setting_card(
++                            ui,
++                            &mut self.targets,
++                            &mut self.list_targets,
++                            content_x,
++                            y,
++                            content_w,
++                            card_h,
++                            title,
++                            sub,
++                            ctrl,
++                            groups[i],
++                        );
++                    }
                  }
                  ui.set_clip(None);
-@@ -5394,6 +7068,7 @@ impl Launcher {
+             }
+@@ -5388,29 +7243,52 @@ impl Launcher {
+                     ),
+                 ];
+ 
++                let list_h = if zl2 {
++                    Self::zl2_settings_total(&rows)
++                } else {
++                    rows.len() as f32 * step_y
++                };
++                let max_scroll = (0.0 + list_h - (list_bottom - list_top)).max(0.0);
++                self.catalog.scroll = self.catalog.scroll.clamp(0.0, max_scroll);
++                self.list_view = Some([list_top, list_bottom, max_scroll]);
++
+                 ui.set_clip(Some([
+                     content_x - 2.0,
+                     list_top,
                      content_w + 4.0,
                      (list_bottom - list_top).max(1.0),
                  ]));
-+                let groups = group_positions(&rows);
-                 for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
-                     let y = list_top + i as f32 * step_y - self.catalog.scroll;
-                     if y + card_h < list_top || y > list_bottom {
-@@ -5410,6 +7085,7 @@ impl Launcher {
-                         title,
-                         sub,
-                         ctrl,
-+                        groups[i],
+-                for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
+-                    let y = list_top + i as f32 * step_y - self.catalog.scroll;
+-                    if y + card_h < list_top || y > list_bottom {
+-                        continue;
+-                    }
+-                    draw_setting_card(
++                if zl2 {
++                    self.draw_zl2_settings_rows(
+                         ui,
+-                        &mut self.targets,
+-                        &mut self.list_targets,
+                         content_x,
+-                        y,
+                         content_w,
+-                        card_h,
+-                        title,
+-                        sub,
+-                        ctrl,
++                        list_top,
++                        list_bottom,
++                        0.0,
++                        rows,
                      );
++                } else {
++                    let groups = group_positions(&rows);
++                    for (i, (title, sub, ctrl)) in rows.into_iter().enumerate() {
++                        let y = list_top + i as f32 * step_y - self.catalog.scroll;
++                        if y + card_h < list_top || y > list_bottom {
++                            continue;
++                        }
++                        draw_setting_card(
++                            ui,
++                            &mut self.targets,
++                            &mut self.list_targets,
++                            content_x,
++                            y,
++                            content_w,
++                            card_h,
++                            title,
++                            sub,
++                            ctrl,
++                            groups[i],
++                        );
++                    }
                  }
                  ui.set_clip(None);
-@@ -5666,6 +7342,52 @@ impl Launcher {
+             }
+@@ -5666,6 +7544,52 @@ impl Launcher {
                  }
                  .into();
              }
@@ -4225,7 +4570,7 @@ index 40ab831..5031eae 100644
              Some(Action::ToggleMaxFpsMode) => {
                  self.catalog.config.max_fps_mode = !self.catalog.config.max_fps_mode;
                  if self.catalog.config.max_fps_mode {
-@@ -6246,6 +7968,10 @@ impl Launcher {
+@@ -6246,6 +8170,10 @@ impl Launcher {
                  self.catalog.offset = 0;
                  self.catalog.search(&self.home);
              }
@@ -4236,7 +4581,7 @@ index 40ab831..5031eae 100644
              Some(Action::FinishNameEdit) => {
                  if self.catalog.editing == Some("name") {
                      self.refresh_wardrobe_account();
-@@ -6603,6 +8329,14 @@ impl Launcher {
+@@ -6603,6 +8531,14 @@ impl Launcher {
                  self.catalog.config.save(&self.home)?;
                  self.catalog.status = "Theme reset to Horizon default (Obsidian Violet).".into();
              }
@@ -4251,7 +4596,7 @@ index 40ab831..5031eae 100644
              Some(Action::SkipIntro) => {
                  self.anim.intro_done = true;
              }
-@@ -7220,3 +8954,52 @@ fn wrap_text_lines(ui: &Ui, face: Face, size: f32, text: &str, max_w: f32) -> Ve
+@@ -7220,3 +9156,52 @@ fn wrap_text_lines(ui: &Ui, face: Face, size: f32, text: &str, max_w: f32) -> Ve
      }
      lines
  }
@@ -4321,19 +4666,20 @@ index 563505c..1473937 100644
  pub(crate) mod browser;
 diff --git a/crates/horizon-client/src/ha_launcher/skin_zl2.rs b/crates/horizon-client/src/ha_launcher/skin_zl2.rs
 new file mode 100644
-index 0000000..c693116
+index 0000000..11bfc6c
 --- /dev/null
 +++ b/crates/horizon-client/src/ha_launcher/skin_zl2.rs
-@@ -0,0 +1,869 @@
+@@ -0,0 +1,860 @@
 +//! The ZL2 shell: ZalithLauncher 2's Material 3 Expressive layout, drawn with this launcher's
 +//! own `Ui` primitives.
 +//!
 +//! The reference is [`LauncherSkin::Zl2`](crate::ha_launcher::ui_skin::LauncherSkin::Zl2): a 40 dp
 +//! top bar with the page's title on the left and four icon entries on the right (files,
 +//! multiplayer, downloads, settings — the selected one opening into an icon + label pill), and a
-+//! home page that is a card grid beside a 30% action menu: the version card on the left, the
-+//! player's skin above the account card and the version row on the right. **There is no navigation
-+//! rail** and no centred destination group: ZL2's navigation is a title plus icon buttons.
++//! home page that is a version-card grid beside a 34% instance card: the big player head, the
++//! name and account type, the version block and one full-width launch button. **There is no
++//! navigation rail** and no centred destination group: ZL2's navigation is a title plus icon
++//! buttons.
 +//!
 +//! A page swap here is a hard cut: `launcher_pages` replaces `catalog.page` and the old page is
 +//! gone on the next frame. The shell therefore draws every page settled on its first frame (alpha
@@ -4374,20 +4720,23 @@ index 0000000..c693116
 +
 +/// The card grid's own margin inside its column (`HomeGrid`'s `padding(6.dp)`).
 +const GRID_PAD: f32 = 6.0;
-+/// A card grid cell's target size; columns are whole and even, so cells land near it.
-+const GRID_CELL: f32 = 20.0;
-+/// The version card's span, in cells (`HomeCards`' `defaultSpan = IntOffset(10, 6)`).
++/// The version card's span in cells (`HomeCards`' `defaultSpan = IntOffset(10, 6)`): ten cells
++/// across the content width, six rows tall, so its height is 6/10 of its width.
 +const CARD_SPAN: f32 = 10.0;
 +const CARD_ROWS: f32 = 6.0;
-+/// The action menu's outer margin: 12 dp off the screen edge and 12 dp above/below.
++/// The instance card's outer margin: 12 dp off the screen edge and 12 dp above/below.
 +const DOCK_MARGIN: f32 = 12.0;
-+/// ZL2's grouped cards: 4 dp inside the outer card, 2 dp between the blocks.
-+const GROUP_PAD: f32 = 4.0;
-+/// The account card and the version row inside the action menu.
-+const ACCOUNT_H: f32 = 54.0;
-+const VERSION_H: f32 = 62.0;
-+/// Between the skin preview and the account group.
-+const SKIN_GAP: f32 = 12.0;
++/// The instance card's own padding (the screenshot's 16 dp).
++const CARD_PAD: f32 = 16.0;
++/// The version card's padding (`VersionCardContent`: `padding(12.dp)`).
++const VERSION_PAD: f32 = 12.0;
++/// The centred player head at the top of the instance card.
++const AVATAR: f32 = 120.0;
++/// The 32 dp version block and the 40 dp gear beside it.
++const VERSION_ICON: f32 = 32.0;
++const GEAR_BTN: f32 = 40.0;
++/// The full-width launch button at the bottom of the card.
++const LAUNCH_H: f32 = 56.0;
 +
 +// ---- Motion, in seconds ----
 +/// A released control eases its press back over this long, ZL2's `ScalingActionButton` release.
@@ -4422,17 +4771,6 @@ index 0000000..c693116
 +/// fading block goes through here.
 +fn fade(c: u32, alpha: f32) -> u32 {
 +    color::with_alpha(c, alpha.clamp(0.0, 1.0))
-+}
-+
-+/// A card-grid cell: columns are whole and even, at least four, so the first and last column sit
-+/// exactly on the grid's edges and a cell is as close to [`GRID_CELL`] as the width allows.
-+fn grid_cell(width: f32) -> f32 {
-+    let width = width.max(1.0);
-+    let mut columns = ((width / GRID_CELL).round().max(0.0) as usize).max(4);
-+    if columns % 2 == 1 {
-+        columns += 1;
-+    }
-+    width / columns as f32
 +}
 +
 +/// Which top-bar entry the page lights: files, downloads or settings; the account entry is not a
@@ -4598,45 +4936,41 @@ index 0000000..c693116
 +    #[allow(dead_code)]
 +    pub(super) fn draw_zl2_rail(&mut self, _ui: &mut Ui, _w: f32, _h: f32) {}
 +
-+    /// ZalithLauncher 2's home: the card grid on the left, the action menu on the right, the
-+    /// 7:3 split of `LauncherScreen`.
++    /// ZalithLauncher 2's home: the version grid on the left, the instance card on the right.
 +    ///
 +    /// The ZL2 shell draws the page settled on its first frame: a page swap replaces the old page
 +    /// on the spot, so a fade-in or a slide from zero would only show the background moving. The
-+    /// caller's `slide_y` is not applied; the grid's own 6 dp is the page margin, and `_x`/`_w`
-+    /// stay in the signature for the caller's layout.
++    /// caller's `slide_y` is therefore not applied; the grid's own 6 dp is the page margin, and
++    /// `_x`/`_w` stay in the signature for the caller's layout.
 +    pub(super) fn draw_zl2_home(&mut self, ui: &mut Ui, _x: f32, _w: f32, h: f32, _slide_y: f32) {
 +        let screen_w = ui.w.max(0.0);
 +        let top = TOP_H;
-+        // `cardWidth = 0.3 * W - 12` (`LauncherScreen.kt`), docked 12 dp off the right edge. On a
-+        // narrow screen it keeps 180 dp so the account and version rows still read.
-+        let dock_w = (screen_w * 0.3 - DOCK_MARGIN).clamp(180.0, 320.0);
++        // The instance card is the screenshot's wide one: 34% of the screen, 240..420 dp, 12 dp
++        // off the right edge and 12 dp above and below.
++        let dock_w = (screen_w * 0.34).clamp(240.0, 420.0);
 +        let dock_x = (screen_w - DOCK_MARGIN - dock_w).max(0.0);
 +        let dock_y = top + DOCK_MARGIN;
-+        let dock_h = (h - top - DOCK_MARGIN * 2.0).max(160.0);
++        let dock_h = (h - top - DOCK_MARGIN * 2.0).max(120.0);
 +        self.draw_zl2_grid(ui, top, dock_x, h - top);
-+        self.draw_zl2_action_menu(ui, dock_x, dock_y, dock_w, dock_h);
++        self.draw_zl2_instance_card(ui, dock_x, dock_y, dock_w, dock_h);
 +    }
 +
-+    /// The left column: ZL2's `CardGrid`, with the version card on it. One version is one card;
-+    /// with no other versions there is nothing else to draw, and no empty card pretending there
-+    /// is. (A second card would sit 6 dp to the right of this one.)
++    /// The left column: the version card, ten cells across the whole content width and six rows
++    /// tall (the screenshot's big card). With no more versions there is nothing else on the grid,
++    /// and no empty card pretending there is one.
 +    fn draw_zl2_grid(&mut self, ui: &mut Ui, top: f32, right: f32, height: f32) {
 +        let grid_w = (right - GRID_PAD * 2.0).max(0.0);
 +        let grid_h = (height - GRID_PAD * 2.0).max(0.0);
 +        if grid_w < 48.0 || grid_h < 48.0 {
 +            return;
 +        }
-+        let cell = grid_cell(grid_w);
-+        let columns = (grid_w / cell.max(0.001)).round().max(1.0);
-+        let card_w = (cell * CARD_SPAN.min(columns)).min(grid_w).max(0.0);
-+        let card_h = (cell * CARD_ROWS).min(grid_h).max(0.0);
-+        self.draw_zl2_version_card(ui, GRID_PAD, top + GRID_PAD, card_w, card_h);
++        let card_h = (grid_w * (CARD_ROWS / CARD_SPAN)).min(grid_h).max(0.0);
++        self.draw_zl2_version_card(ui, GRID_PAD, top + GRID_PAD, grid_w, card_h);
 +    }
 +
-+    /// ZL2's version card (`VersionCardContent`'s shape): the instance's name, the game version,
-+    /// a line about it, and the round play button at the bottom-right. The card itself opens the
-+    /// version settings; the button starts the game.
++    /// ZL2's version card: the instance's name, the game version, a line about it, and the round
++    /// play button at the bottom-right. The card itself opens the version settings; the button
++    /// starts the game.
 +    fn draw_zl2_version_card(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32, h: f32) {
 +        let th = crate::ha_launcher::client::ui_theme::active_theme();
 +        let rect = [x, y, w.max(0.0), h.max(0.0)];
@@ -4645,37 +4979,38 @@ index 0000000..c693116
 +        ui.rounded(x, y, w, h, radius, th.surface);
 +        ui.border(x, y, w, h, radius, th.border);
 +
++        let pad = VERSION_PAD;
 +        let play = [
-+            (x + w - 54.0).max(x + 14.0),
-+            (y + h - 54.0).max(y + 14.0),
++            (x + w - pad - 40.0).max(x + pad),
++            (y + h - pad - 40.0).max(y + pad),
 +            40.0,
 +            40.0,
 +        ];
-+        let text_w = (play[0] - 12.0 - (x + 14.0)).max(40.0);
++        let text_w = (play[0] - 12.0 - (x + pad)).max(40.0);
 +        let title = ui.fit_text(Face::Medium, 14.0, &self.profile_title(), text_w);
 +        ui.text(
 +            Face::Medium,
 +            14.0,
-+            x + 14.0,
-+            y + 12.0,
++            x + pad,
++            y + pad,
 +            th.text_primary,
 +            &title,
 +        );
-+        let version = ui.fit_text(Face::Regular, 11.0, "Minecraft 26.3", text_w);
++        let version = ui.fit_text(Face::Regular, 12.0, "Minecraft 26.3", text_w);
 +        ui.text(
 +            Face::Regular,
-+            11.0,
-+            x + 14.0,
-+            y + 36.0,
++            12.0,
++            x + pad,
++            y + pad + 24.0,
 +            color::with_alpha(th.text_muted, 0.7),
 +            &version,
 +        );
-+        let summary = ui.fit_text(Face::Regular, 11.0, &self.profile_summary(), text_w);
++        let summary = ui.fit_text(Face::Regular, 12.0, &self.profile_summary(), text_w);
 +        ui.text(
 +            Face::Regular,
-+            11.0,
-+            x + 14.0,
-+            y + 54.0,
++            12.0,
++            x + pad,
++            y + pad + 42.0,
 +            color::with_alpha(th.text_muted, 0.7),
 +            &summary,
 +        );
@@ -4691,129 +5026,130 @@ index 0000000..c693116
 +        self.targets.push((play, Action::Play));
 +    }
 +
-+    /// ZL2's action menu: the player's skin above, then the account card and the version row as
-+    /// one 28/4 group. No tile shortcuts and no swap control — the menu is the instance's, not a
-+    /// launcher toolbar.
-+    fn draw_zl2_action_menu(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32, h: f32) {
++    /// The instance card on the right, as the ZL2 home screenshot draws it: a big centred head,
++    /// the player's name and account type under it, the version block with the gear at the
++    /// bottom, and one full-width launch button.
++    fn draw_zl2_instance_card(&mut self, ui: &mut Ui, x: f32, y: f32, w: f32, h: f32) {
 +        let th = crate::ha_launcher::client::ui_theme::active_theme();
-+        let (x, w, h) = (x.max(0.0), w.max(0.0), h.max(0.0));
-+        let account = self.zl2_account_name();
-+        let group_h = GROUP_PAD * 2.0 + ACCOUNT_H + LauncherSkin::ZL2_GROUP_GAP + VERSION_H;
-+        let group_y = (y + h - group_h).max(y);
-+        let preview_h = (group_y - y - SKIN_GAP).max(0.0);
-+
-+        // The 3D/2D skin preview: a large player head — a placeholder for the rendered model ZL2
-+        // draws here. It is on the page from the first frame, like the rest of the shell.
-+        if preview_h >= 48.0 && w >= 48.0 {
-+            let head = (w * 0.62).min(preview_h * 0.62).clamp(40.0, 200.0);
-+            ui.avatar_head_2d(
-+                x + (w - head).max(0.0) * 0.5,
-+                y + (preview_h - head).max(0.0) * 0.5,
-+                head,
-+                &account,
-+            );
-+        }
-+
++        let (x, y, w, h) = (x.max(0.0), y.max(0.0), w.max(0.0), h.max(0.0));
 +        let radius = LauncherSkin::ZL2_CARD_RADIUS;
-+        ui.rounded(x, group_y, w, group_h, radius, th.surface);
-+        ui.border(x, group_y, w, group_h, radius, th.border);
++        ui.rounded(x, y, w, h, radius, th.surface);
++        ui.border(x, y, w, h, radius, th.border);
 +
-+        // The account card: 38 dp face, the name at titleSmall, the account type at labelSmall
-+        // 70%, and 8 dp of padding — `AccountAvatarRow`'s geometry.
-+        let account_rect = [
-+            x + GROUP_PAD,
-+            group_y + GROUP_PAD,
-+            (w - GROUP_PAD * 2.0).max(0.0),
-+            ACCOUNT_H,
-+        ];
-+        let amount = self.press_amount(ui, account_rect);
-+        let [ax, ay, aw, ah] = pressed_rect(account_rect, amount);
-+        ui.rounded(ax, ay, aw, ah, 20.0, th.surface_bright);
-+        ui.avatar_head_2d(ax + 8.0, ay + (ah - 38.0).max(0.0) * 0.5, 38.0, &account);
-+        let text_x = ax + 58.0;
-+        let text_w = (aw - 58.0 - 8.0).max(20.0);
-+        let name = ui.fit_text(Face::Medium, 14.0, &account, text_w);
-+        ui.text(Face::Medium, 14.0, text_x, ay + 8.0, th.text_primary, &name);
++        let account = self.zl2_account_name();
++        let pad = CARD_PAD;
++        // The fixed stack under the head: padding, name + type, the version block and the
++        // button. The head takes what is left, up to its 120 dp.
++        let name_h = (16.0f32 * 1.45).round();
++        let kind_h = (12.0f32 * 1.45).round();
++        let fixed = pad * 2.0 + 10.0 + name_h + 2.0 + kind_h + 12.0 + GEAR_BTN + 12.0 + LAUNCH_H;
++        let avatar = AVATAR
++            .min((w - pad * 2.0).max(0.0))
++            .min((h - fixed).max(48.0));
++        let avatar_y = y + pad;
++        ui.avatar_head_2d(x + (w - avatar) * 0.5, avatar_y, avatar, &account);
++
++        let name_y = avatar_y + avatar + 10.0;
++        let name = ui.fit_text(Face::Medium, 16.0, &account, (w - pad * 2.0).max(40.0));
++        let name_w = ui.measure(Face::Medium, 16.0, &name);
++        ui.text(
++            Face::Medium,
++            16.0,
++            x + ((w - name_w) * 0.5).max(0.0),
++            name_y,
++            th.text_primary,
++            &name,
++        );
 +        let kind = if self.login.signed_in {
 +            "Microsoft account"
 +        } else {
 +            "Offline account"
 +        };
-+        let kind = ui.fit_text(Face::Regular, 11.0, kind, text_w);
++        let kind = ui.fit_text(Face::Regular, 12.0, kind, (w - pad * 2.0).max(40.0));
++        let kind_w = ui.measure(Face::Regular, 12.0, &kind);
 +        ui.text(
 +            Face::Regular,
-+            11.0,
-+            text_x,
-+            ay + 29.0,
-+            color::with_alpha(th.text_muted, 0.7),
++            12.0,
++            x + ((w - kind_w) * 0.5).max(0.0),
++            name_y + name_h + 2.0,
++            th.text_muted,
 +            &kind,
 +        );
-+        if amount > 0.01 {
-+            press_wash(ui, [ax, ay, aw, ah], 20.0, amount);
-+        }
-+        self.targets.push((account_rect, Action::Account));
 +
-+        // The version row: a 38 dp icon block, the instance's name and summary, and the 40 dp
-+        // round play button — `VersionsContent`'s row.
-+        let version_rect = [
-+            x + GROUP_PAD,
-+            group_y + GROUP_PAD + ACCOUNT_H + LauncherSkin::ZL2_GROUP_GAP,
-+            (w - GROUP_PAD * 2.0).max(0.0),
-+            VERSION_H,
++        // The version block: a 32 dp icon, "26.3" over "26.3", and the gear on the right.
++        let version_y = y + h - pad - LAUNCH_H - 12.0 - GEAR_BTN;
++        let icon = [x + pad, version_y + 4.0, VERSION_ICON, VERSION_ICON];
++        ui.rounded(icon[0], icon[1], icon[2], icon[3], 8.0, th.surface_dim);
++        ui.icon(Icon::Monitor, icon[0] + 8.0, icon[1] + 8.0, 16.0, th.accent);
++        let gear = [
++            (x + w - pad - GEAR_BTN).max(x + pad),
++            version_y,
++            GEAR_BTN,
++            GEAR_BTN,
 +        ];
-+        ui.rounded(
-+            version_rect[0],
-+            version_rect[1],
-+            version_rect[2],
-+            version_rect[3],
-+            20.0,
-+            th.surface_bright,
-+        );
-+        let icon_rect = [version_rect[0] + 8.0, version_rect[1] + 12.0, 38.0, 38.0];
-+        ui.rounded(icon_rect[0], icon_rect[1], 38.0, 38.0, 12.0, th.surface_dim);
-+        ui.icon(
-+            Icon::Monitor,
-+            icon_rect[0] + 9.0,
-+            icon_rect[1] + 9.0,
-+            20.0,
-+            th.accent,
-+        );
-+        let play = [
-+            (version_rect[0] + version_rect[2] - 48.0).max(version_rect[0] + 56.0),
-+            version_rect[1] + 11.0,
-+            40.0,
-+            40.0,
-+        ];
-+        let row_text_x = version_rect[0] + 56.0;
-+        let row_text_w = (play[0] - 10.0 - row_text_x).max(20.0);
-+        let name = ui.fit_text(Face::Medium, 14.0, &self.profile_title(), row_text_w);
++        let text_x = icon[0] + VERSION_ICON + 10.0;
++        let text_w = (gear[0] - 8.0 - text_x).max(40.0);
++        let version = ui.fit_text(Face::Medium, 14.0, "26.3", text_w);
 +        ui.text(
 +            Face::Medium,
 +            14.0,
-+            row_text_x,
-+            version_rect[1] + 12.0,
++            text_x,
++            version_y + 2.0,
 +            th.text_primary,
-+            &name,
++            &version,
 +        );
-+        let summary = ui.fit_text(Face::Regular, 11.0, &self.profile_summary(), row_text_w);
++        let loader = ui.fit_text(Face::Regular, 12.0, "26.3", text_w);
 +        ui.text(
 +            Face::Regular,
-+            11.0,
-+            row_text_x,
-+            version_rect[1] + 33.0,
-+            color::with_alpha(th.text_muted, 0.7),
-+            &summary,
++            12.0,
++            text_x,
++            version_y + 22.0,
++            th.text_muted,
++            &loader,
 +        );
-+        self.targets.push((version_rect, Action::Profile));
 +
-+        let amount = self.press_amount(ui, play);
-+        let [px, py, pw, ph] = pressed_rect(play, amount);
-+        ui.rounded(px, py, pw, ph, 20.0, th.accent);
-+        ui.icon(Icon::Play, px + 11.0, py + 11.0, 18.0, th.on_accent);
++        let amount = self.press_amount(ui, gear);
++        let [gx, gy, gw, gh] = pressed_rect(gear, amount);
++        ui.rounded(gx, gy, gw, gh, 20.0, th.surface_bright);
++        ui.icon(Icon::Gear, gx + 10.0, gy + 10.0, 20.0, th.text_muted);
 +        if amount > 0.01 {
-+            press_wash(ui, [px, py, pw, ph], 20.0, amount);
++            press_wash(ui, [gx, gy, gw, gh], 20.0, amount);
 +        }
-+        self.targets.push((play, Action::Play));
++        self.targets.push((gear, Action::Profile));
++
++        // The launch button: the card's width less its padding, 56 dp tall, radius 28.
++        let button = [
++            x + pad,
++            y + h - pad - LAUNCH_H,
++            (w - pad * 2.0).max(0.0),
++            LAUNCH_H,
++        ];
++        let amount = self.press_amount(ui, button);
++        let [bx, by, bw, bh] = pressed_rect(button, amount);
++        ui.rounded(bx, by, bw, bh, 28.0, th.accent);
++        let label = ui.fit_text(Face::Medium, 16.0, "Play", (bw - 64.0).max(40.0));
++        let label_w = ui.measure(Face::Medium, 16.0, &label);
++        let content_w = (20.0 + 8.0 + label_w).min(bw.max(0.0));
++        let start = (bx + (bw - content_w) * 0.5).max(bx + 8.0);
++        ui.icon(
++            Icon::Play,
++            start,
++            by + (bh - 20.0).max(0.0) * 0.5,
++            20.0,
++            th.on_accent,
++        );
++        ui.text(
++            Face::Medium,
++            16.0,
++            start + 28.0,
++            by + (bh - 16.0 * 1.45).max(0.0) * 0.5,
++            th.on_accent,
++            &label,
++        );
++        if amount > 0.01 {
++            press_wash(ui, [bx, by, bw, bh], 28.0, amount);
++        }
++        self.targets.push((button, Action::Play));
 +    }
 +
 +    /// A 40 dp top-bar icon button: a circle, the icon in the bar's muted colour, and the press
@@ -5196,7 +5532,7 @@ index 0000000..c693116
 +}
 diff --git a/crates/horizon-client/src/ha_launcher/ui_skin.rs b/crates/horizon-client/src/ha_launcher/ui_skin.rs
 new file mode 100644
-index 0000000..e8035a3
+index 0000000..7e30837
 --- /dev/null
 +++ b/crates/horizon-client/src/ha_launcher/ui_skin.rs
 @@ -0,0 +1,197 @@
@@ -5208,9 +5544,9 @@ index 0000000..e8035a3
 +//! [`LauncherSkin::Zl2`] follows ZalithLauncher 2's Material 3 Expressive language (MIT, see
 +//! `THIRD_PARTY_NOTICES.md`): a 40 dp top bar with the page's title on the left and four icon
 +//! buttons on the right (files, multiplayer, downloads, settings), and a home page split 7:3
-+//! between a card grid and the instance's action menu — the player's skin above the account card
-+//! and the version row. **There is no navigation rail** and no centred destination pill: ZL2 has
-+//! never had either. Nothing of ZalithLauncher's code is copied here: only the measurements its
++//! between a version-card grid and the instance card — a big player head, the name and account
++//! type, the version block and one launch button. **There is no navigation rail** and no centred
++//! destination pill: ZL2 has never had either. Nothing of ZalithLauncher's code is copied here: only the measurements its
 +//! Compose screens define (ContentWeight 7:3, ActionMenuOuterPadding 12 dp, the 20 dp card-grid
 +//! cell, the grouped-card radii) are reproduced with this launcher's own drawing primitives.
 +//!
@@ -8197,10 +8533,10 @@ index 0000000..d626ead
 +}
 diff --git a/crates/horizon-client/src/ha_launcher/zl2_ingame.rs b/crates/horizon-client/src/ha_launcher/zl2_ingame.rs
 new file mode 100644
-index 0000000..af6174b
+index 0000000..023a824
 --- /dev/null
 +++ b/crates/horizon-client/src/ha_launcher/zl2_ingame.rs
-@@ -0,0 +1,1183 @@
+@@ -0,0 +1,1187 @@
 +//! The in-game right-hand sidebar (ZLR's floating rail): frame generation, the frame rate, the
 +//! world's resolution scale, TAA / FXAA, the pacing mode and the way back to the launcher, over
 +//! the HUD of a world.
@@ -9034,7 +9370,11 @@ index 0000000..af6174b
 +            g.frame_generation.label(),
 +            (s * 100.0).clamp(0.0, 100.0)
 +        ),
-+        (true, None) => format!("{:.0} fps drawn", fps),
++        // On, not held back by the frame rate, and still no made frame: the game's own gate
++        // (HDR, a shader pack's post pass, menu blur, a non-Fifo surface) is stopping it.
++        (true, None) => {
++            "on, but the game is not making frames (shader pack, HDR or menu)".to_owned()
++        }
 +    };
 +    let sub = ui.fit_text(Face::Regular, 11.0, &sub, inner_w);
 +    ui.text(
@@ -10870,10 +11210,10 @@ index 0000000..a07062b
 +}
 diff --git a/crates/horizon-client/src/i18n_zh.rs b/crates/horizon-client/src/i18n_zh.rs
 new file mode 100644
-index 0000000..d17ac5d
+index 0000000..52ed609
 --- /dev/null
 +++ b/crates/horizon-client/src/i18n_zh.rs
-@@ -0,0 +1,3334 @@
+@@ -0,0 +1,3349 @@
 +//! 中文界面映射：英文原文 -> 简体中文。
 +//! 由渲染层唯一汇聚点 Ui::text_line 调用；未命中则原样返回。
 +//!
@@ -14199,6 +14539,21 @@ index 0000000..d17ac5d
 +    ),
 +    ("{}v{}  •  MC {}  ({})", "{}v{}  •  MC {}（{}）"),
 +    ("● Shape: {} ⌄", "● 形状：{} ⌄"),
++    // —— 游戏内侧栏 / 渲染器页状态 ——
++    (
++        "on, but the game is not making frames (shader pack, HDR or menu)",
++        "已开启，但游戏没有生成帧（光影包 / HDR / 菜单模糊）",
++    ),
++    (
++        "held: the real frames are under the floor",
++        "已暂停：真实帧率低于下限",
++    ),
++    ("frame generation off", "帧生成已关闭"),
++    ("fps", "帧"),
++    ("The mod registry answered", "模组仓库返回"),
++    ("Account", "账户"),
++    ("Renderers & drivers", "渲染器与驱动"),
++    ("Graphics & Frame Generation", "画面与插帧"),
 +];
 +
 +#[inline]
