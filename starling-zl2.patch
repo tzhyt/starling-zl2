@@ -1,17 +1,18 @@
 diff --git a/crates/horizon-client-render/src/gfx.rs b/crates/horizon-client-render/src/gfx.rs
-index 44fd079..e7e9301 100644
+index 44fd079..de5b35d 100644
 --- a/crates/horizon-client-render/src/gfx.rs
 +++ b/crates/horizon-client-render/src/gfx.rs
-@@ -411,6 +411,8 @@ mod entity_source;
+@@ -411,6 +411,9 @@ mod entity_source;
  pub mod external;
  mod flat;
  mod frame_gen;
 +/// Why frame generation is not making frames, when it is switched on (`held_off`).
++pub use frame_gen::Block as FrameGenBlock;
 +pub use frame_gen::HeldOff;
  mod frustum;
  mod gpu_culling;
  mod hdr;
-@@ -5863,6 +5865,9 @@ impl Renderer {
+@@ -5863,6 +5866,9 @@ impl Renderer {
      /// as the spare (`release_surface`): `resume` would take it back, on a window that is gone,
      /// and draw to nothing (a black screen on the way back from the browser or the file picker).
      pub fn suspend(&mut self) {
@@ -21,7 +22,7 @@ index 44fd079..e7e9301 100644
          self.surface = None;
          *self
              .spare_surface
-@@ -7463,6 +7468,14 @@ impl Renderer {
+@@ -7463,6 +7469,18 @@ impl Renderer {
      pub fn frame_generation_share(&self) -> Option<f32> {
          self.frame_gen.made_share
      }
@@ -32,11 +33,15 @@ index 44fd079..e7e9301 100644
 +    pub fn frame_generation_held_off(&self) -> Option<HeldOff> {
 +        self.frame_gen.held_off()
 +    }
++    /// Why the last frame was or was not made (`FrameGenBlock`), for the in-game sidebar.
++    pub fn frame_generation_block(&self) -> FrameGenBlock {
++        self.frame_gen.block
++    }
 +
      /// Frame generation on or off (FSR 3.1's frame interpolation).
      pub fn set_frame_generation(&mut self, on: bool) {
          if !on {
-@@ -7470,6 +7483,14 @@ impl Renderer {
+@@ -7470,6 +7488,14 @@ impl Renderer {
          }
          self.frame_gen.on = on;
      }
@@ -51,32 +56,60 @@ index 44fd079..e7e9301 100644
      /// `upscale`: output pixels per rendered pixel, for TAA to rebuild (1: native).
      /// `sharpness`: how much TAA's upscaled picture is sharpened, 0..=1.
      pub fn set_world_post(
-@@ -8525,7 +8546,12 @@ impl Renderer {
+@@ -8525,16 +8551,41 @@ impl Renderer {
          // Frame generation: its present thread acquires and presents, this frame draws
          // into frames of its own. Not over menus that blur the frame, a shader pack's
          // own post passes, HDR (or the 16-bit frame it was started with) or the title screen.
+-        let fg = self.frame_gen.on
+-            && !self.frame_gen.paused
+-            && self.hdr.is_none()
+-            && self.output.frame.format == self.config.format.remove_srgb_suffix()
+-            && !frame.title
+-            && frame.menu_blur.is_none()
+-            && self.pack_post.as_ref().is_none_or(|p| p.1.is_none())
+-            && self.native.as_ref().is_none_or(|n| n.post.is_none())
+-            && (self.surface.is_none()
+-                || self.config.usage.contains(wgpu::TextureUsages::COPY_DST));
 +        // Sampled every frame before the gate, on or off: made frames are held back while
 +        // the real ones come slower than 45 fps (`FrameGen::frames_are_smooth`), which has
 +        // to see the frames recover while it holds them off.
 +        let smooth = self.frame_gen.frames_are_smooth(Instant::now());
-         let fg = self.frame_gen.on
-+            && smooth
-             && !self.frame_gen.paused
-             && self.hdr.is_none()
-             && self.output.frame.format == self.config.format.remove_srgb_suffix()
-@@ -8533,6 +8559,10 @@ impl Renderer {
-             && frame.menu_blur.is_none()
-             && self.pack_post.as_ref().is_none_or(|p| p.1.is_none())
-             && self.native.as_ref().is_none_or(|n| n.post.is_none())
-+            // Only under Fifo: the made frame is shown on a thread of its own, and Mailbox or
-+            // Immediate would let the compositor drop or replace it, drifting from the sleep
-+            // that places it half a real frame after the one it was made from.
-+            && self.config.present_mode == wgpu::PresentMode::Fifo
-             && (self.surface.is_none()
-                 || self.config.usage.contains(wgpu::TextureUsages::COPY_DST));
++        // The same gate the boolean was, one reason at a time, so the in-game sidebar can say which
++        // condition is stopping the made frames instead of a log line nobody reads.
++        let block = if !self.frame_gen.on {
++            FrameGenBlock::Off
++        } else if !smooth {
++            FrameGenBlock::Slow
++        } else if self.frame_gen.paused {
++            FrameGenBlock::Paused
++        } else if self.hdr.is_some() {
++            FrameGenBlock::Hdr
++        } else if self.output.frame.format != self.config.format.remove_srgb_suffix() {
++            FrameGenBlock::Format
++        } else if frame.title {
++            FrameGenBlock::Title
++        } else if frame.menu_blur.is_some() {
++            FrameGenBlock::MenuBlur
++        } else if !self.pack_post.as_ref().is_none_or(|p| p.1.is_none()) {
++            FrameGenBlock::PackPost
++        } else if !self.native.as_ref().is_none_or(|n| n.post.is_none()) {
++            FrameGenBlock::NativePost
++        } else if self.config.present_mode != wgpu::PresentMode::Fifo {
++            FrameGenBlock::NotFifo
++        } else if !(self.surface.is_none()
++            || self.config.usage.contains(wgpu::TextureUsages::COPY_DST))
++        {
++            FrameGenBlock::Surface
++        } else {
++            FrameGenBlock::Running
++        };
++        self.frame_gen.block = block;
++        let fg = block == FrameGenBlock::Running;
          if !fg {
+             self.frame_gen.stop();
+         }
 diff --git a/crates/horizon-client-render/src/gfx/frame_gen.rs b/crates/horizon-client-render/src/gfx/frame_gen.rs
-index e205068..e7efd7e 100644
+index e205068..0e5dffd 100644
 --- a/crates/horizon-client-render/src/gfx/frame_gen.rs
 +++ b/crates/horizon-client-render/src/gfx/frame_gen.rs
 @@ -6,6 +6,11 @@
@@ -91,7 +124,7 @@ index e205068..e7efd7e 100644
  
  mod interpolation;
  mod motion;
-@@ -25,6 +30,48 @@ use std::{
+@@ -25,6 +30,99 @@ use std::{
  /// Frames to draw into: a pair being drawn, a pair waiting and a pair being shown.
  const FRAMES: usize = 6;
  
@@ -131,6 +164,57 @@ index e205068..e7efd7e 100644
 +    Capped,
 +}
 +
++/// Why a frame is not being made, when the setting is on: checked in that order by the renderer
++/// (`gfx::Renderer::render`) and shown by the in-game sidebar, so a player can tell a shader pack
++/// from a slow machine without a log.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Block {
++    /// Made frames are running.
++    Running,
++    /// The setting is off.
++    Off,
++    /// The real frames are too slow (or the cap too low) for the made ones.
++    Slow,
++    /// The present thread failed once and the renderer has not taken the surface back yet.
++    Paused,
++    /// HDR output is on: the made frame would be made from the wrong frame.
++    Hdr,
++    /// The frame is not the 8-bit one the made frames are made from.
++    Format,
++    /// The title screen.
++    Title,
++    /// A menu blurring the frame.
++    MenuBlur,
++    /// A shader pack with post passes of its own.
++    PackPost,
++    /// One of Horizon's own post passes.
++    NativePost,
++    /// Not a Fifo surface: the made frame would drift from the compositor.
++    NotFifo,
++    /// The surface cannot be copied into.
++    Surface,
++}
++
++impl Block {
++    /// The short English line the in-game sidebar shows (translated by the i18n table).
++    pub fn reason(self) -> &'static str {
++        match self {
++            Self::Running => "made frames running",
++            Self::Off => "frame generation off",
++            Self::Slow => "held: the real frames are under the floor",
++            Self::Paused => "paused: the present thread is resting after a failure",
++            Self::Hdr => "HDR output is on",
++            Self::Format => "the frame is not the 8-bit one it needs",
++            Self::Title => "the title screen",
++            Self::MenuBlur => "a menu is blurring the frame",
++            Self::PackPost => "a shader pack is drawing post passes",
++            Self::NativePost => "Horizon's post passes are on",
++            Self::NotFifo => "the surface is not Fifo",
++            Self::Surface => "the surface cannot be copied into",
++        }
++    }
++}
++
 +/// How far the camera may travel between two frames, in blocks, and how far it may turn,
 +/// in radians, before a made frame between them smears a jump across the screen instead
 +/// of bridging it (a teleport, a dimension change, a spectator's cut).
@@ -140,7 +224,16 @@ index e205068..e7efd7e 100644
  /// `HORIZON_FRAMEGEN_DEBUG=generated`: show only made frames (AMD's debug view), so a
  /// screenshot or an offscreen frame is the made one; `motion`: the same, each made frame
  /// showing what moved on its own in blue (its motion vectors in red and green).
-@@ -55,6 +102,23 @@ pub struct FrameGen {
+@@ -45,6 +143,8 @@ fn debug() -> Option<&'static str> {
+ 
+ pub struct FrameGen {
+     pub on: bool,
++    /// Why the last frame was or was not made (`Block`), for the in-game sidebar.
++    pub block: Block,
+     /// The present thread failed to show a frame (or died): until the renderer has
+     /// acquired a frame itself, the normal path runs and handles the surface.
+     pub paused: bool,
+@@ -55,6 +155,23 @@ pub struct FrameGen {
      interval: Duration,
      /// The last frame's unjittered `view_proj` and camera.
      previous: Option<(DMat4, DVec3)>,
@@ -164,7 +257,14 @@ index e205068..e7efd7e 100644
      /// The last frame's hand vertices and the bob and view they were drawn with.
      hand: Vec<crate::mesher::Vertex>,
      hand_view: Mat4,
-@@ -110,6 +174,15 @@ impl FrameGen {
+@@ -104,12 +221,22 @@ impl FrameGen {
+     pub fn new() -> Self {
+         Self {
+             on: false,
++            block: Block::Off,
+             paused: false,
+             gpu: None,
+             presenter: None,
              last: None,
              interval: Duration::from_millis(16),
              previous: None,
@@ -180,7 +280,7 @@ index e205068..e7efd7e 100644
              hand: Vec::new(),
              hand_view: Mat4::IDENTITY,
              offscreen_generated: None,
-@@ -129,6 +202,7 @@ impl FrameGen {
+@@ -129,6 +256,7 @@ impl FrameGen {
          (self.real, self.made) = (0, 0);
          self.last = None;
          self.previous = None;
@@ -188,7 +288,7 @@ index e205068..e7efd7e 100644
          self.hand.clear();
          if let Some(motion) = &mut self.motion {
              motion.reset();
-@@ -189,11 +263,104 @@ impl FrameGen {
+@@ -189,11 +317,104 @@ impl FrameGen {
              .track(entities, spans, camera);
      }
  
@@ -293,7 +393,7 @@ index e205068..e7efd7e 100644
          previous.map(|(p, pc)| super::world_post::reprojection(p, pc, current, camera).as_mat4())
      }
  
-@@ -299,7 +466,9 @@ impl FrameGen {
+@@ -299,7 +520,9 @@ impl FrameGen {
      ) -> bool {
          let gpu = self.gpu.as_mut().expect("world() ran this frame");
          post.finish_with(encoder, screen, &gpu.world_group, None);
@@ -304,7 +404,7 @@ index e205068..e7efd7e 100644
          let reproject = camera.reproject.unwrap_or(Mat4::IDENTITY);
          let object_motion = self
              .motion
-@@ -393,6 +562,67 @@ impl FrameGen {
+@@ -393,6 +616,67 @@ impl FrameGen {
      }
  }
  
@@ -372,7 +472,7 @@ index e205068..e7efd7e 100644
  /// A frame to draw into, like the swapchain's.
  fn frame(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgpu::Texture {
      device.create_texture(&wgpu::TextureDescriptor {
-@@ -541,6 +771,116 @@ mod tests {
+@@ -541,6 +825,116 @@ mod tests {
          }
      }
  
@@ -713,10 +813,10 @@ index 2b3a74b..8f33968 100644
              // Where it is offered (`Renderer::gpu_culling_offer`); unchanged, it does nothing.
              // Auto has it on while its measurements say so (`GpuCullingAuto`), and starts over
 diff --git a/crates/horizon-client/src/game/starling/mobile_controls/mod.rs b/crates/horizon-client/src/game/starling/mobile_controls/mod.rs
-index d57a5bb..293fd6a 100644
+index d57a5bb..87b0f68 100644
 --- a/crates/horizon-client/src/game/starling/mobile_controls/mod.rs
 +++ b/crates/horizon-client/src/game/starling/mobile_controls/mod.rs
-@@ -244,6 +244,20 @@ impl Game<'_> {
+@@ -244,6 +244,23 @@ impl Game<'_> {
              .frame_at
              .replace(now)
              .map_or(0., |at| now.duration_since(at).as_secs_f32().min(0.2));
@@ -732,12 +832,15 @@ index d57a5bb..293fd6a 100644
 +                    .as_ref()
 +                    .and_then(|r| r.frame_generation_held_off())
 +                    .map(|_| true),
++                self.renderer
++                    .as_ref()
++                    .map(|r| r.frame_generation_block().reason()),
 +            );
 +        }
          let in_menu = self.pad_in_menu();
          // The F3+F4 switcher opens while F3 is held and picks the mode when F3 is let go: going
          // into it lets go of nothing, else the cancelled F3 closed it the next frame (#461).
-@@ -443,6 +457,21 @@ impl Game<'_> {
+@@ -443,6 +460,21 @@ impl Game<'_> {
          }
          let mut b = HudBatch::new([w, h], self.settings.gui_scale_inputs());
          let p = [t.location.x as f32 / b.scale, t.location.y as f32 / b.scale];
@@ -8748,10 +8851,10 @@ index 0000000..d626ead
 +}
 diff --git a/crates/horizon-client/src/ha_launcher/zl2_ingame.rs b/crates/horizon-client/src/ha_launcher/zl2_ingame.rs
 new file mode 100644
-index 0000000..023a824
+index 0000000..7e8c10d
 --- /dev/null
 +++ b/crates/horizon-client/src/ha_launcher/zl2_ingame.rs
-@@ -0,0 +1,1187 @@
+@@ -0,0 +1,1206 @@
 +//! The in-game right-hand sidebar (ZLR's floating rail): frame generation, the frame rate, the
 +//! world's resolution scale, TAA / FXAA, the pacing mode and the way back to the launcher, over
 +//! the HUD of a world.
@@ -8960,6 +9063,8 @@ index 0000000..023a824
 +    fps: f32,
 +    share: Option<f32>,
 +    held: Option<bool>,
++    /// The renderer's own reason line (`FrameGenBlock::reason`), translated by the i18n table.
++    reason: Option<&'static str>,
 +    /// The game's file as the panel last read it.
 +    gfx: Graphics,
 +    dir: PathBuf,
@@ -8988,6 +9093,7 @@ index 0000000..023a824
 +            fps: 0.0,
 +            share: None,
 +            held: None,
++            reason: None,
 +            gfx,
 +            dir,
 +            text,
@@ -9058,6 +9164,7 @@ index 0000000..023a824
 +                self.fps,
 +                self.share,
 +                self.held,
++                self.reason,
 +                self.error.as_deref(),
 +                &mut hits,
 +            );
@@ -9146,10 +9253,17 @@ index 0000000..023a824
 +    }
 +
 +    /// The game's frame rate, and the renderer's share of made frames.
-+    pub(super) fn observe(&mut self, fps: f32, made_share: Option<f32>, held: Option<bool>) {
++    pub(super) fn observe(
++        &mut self,
++        fps: f32,
++        made_share: Option<f32>,
++        held: Option<bool>,
++        reason: Option<&'static str>,
++    ) {
 +        self.fps = fps;
 +        self.share = made_share;
 +        self.held = held;
++        self.reason = reason;
 +    }
 +
 +    /// Let go of everything: the app went to the background, or the screen went away.
@@ -9492,6 +9606,7 @@ index 0000000..023a824
 +    fps: f32,
 +    share: Option<f32>,
 +    held: Option<bool>,
++    reason: Option<&'static str>,
 +    error: Option<&str>,
 +    hits: &mut Vec<Hit>,
 +) {
@@ -9579,6 +9694,8 @@ index 0000000..023a824
 +    );
 +    let sub = match (g.frame_generation != FrameGeneration::Off, share) {
 +        (false, _) => "frame generation off".to_owned(),
++        // The renderer says which condition is stopping it; that beats guessing from the numbers.
++        (true, None) if reason.is_some() => reason.unwrap_or_default().to_owned(),
 +        (true, _) if held == Some(true) => "held: the real frames are under the floor".to_owned(),
 +        (true, Some(s)) => format!(
 +            "{} · {:.0}% made",
@@ -9902,8 +10019,13 @@ index 0000000..023a824
 +}
 +
 +/// The frame rate the game measured, and `Renderer::frame_generation_share`.
-+pub(crate) fn observe(fps: f32, made_share: Option<f32>, held: Option<bool>) {
-+    with(|sidebar| sidebar.observe(fps, made_share, held));
++pub(crate) fn observe(
++    fps: f32,
++    made_share: Option<f32>,
++    held: Option<bool>,
++    reason: Option<&'static str>,
++) {
++    with(|sidebar| sidebar.observe(fps, made_share, held, reason));
 +}
 +
 +/// Let go of the press: the app went to the background (`touch_release_all`).
